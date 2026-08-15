@@ -119,7 +119,7 @@ Extend the spike to match appearing windows to recorded placements FIFO by app_i
 | Depends On | T-008 |
 | References | window-application-matching,multi-window-single-launch |
 
-### T-010: Workspace reconstruction
+### [x] T-010: Workspace reconstruction
 
 Build workspace reconstruction so it runs before any application is launched: given a snapshot whose (output, index) workspace layout does not match the current session, rename and reposition workspaces (SetWorkspaceName, MoveWorkspaceToIndex, MoveWorkspaceToMonitor) to recreate the recorded layout. Unit test the reconstruction plan against the mock.
 

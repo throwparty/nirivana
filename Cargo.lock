@@ -140,6 +140,7 @@ dependencies = [
  "nirivana-ipc",
  "nirivana-launch",
  "nirivana-model",
+ "nirivana-restore",
  "nirivana-snapshot",
  "nirivana-testkit",
  "serde",
@@ -171,6 +172,15 @@ dependencies = [
  "niri-ipc",
  "nirivana-testkit",
  "serde_json",
+]
+
+[[package]]
+name = "nirivana-restore"
+version = "0.1.0"
+dependencies = [
+ "niri-ipc",
+ "nirivana-ipc",
+ "nirivana-testkit",
 ]
 
 [[package]]

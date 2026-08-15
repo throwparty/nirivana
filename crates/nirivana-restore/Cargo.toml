@@ -1,0 +1,12 @@
+[package]
+name = "nirivana-restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nirivana-ipc = { path = "../nirivana-ipc" }
+niri-ipc = { workspace = true }
+
+[dev-dependencies]
+nirivana-testkit = { path = "../nirivana-testkit" }

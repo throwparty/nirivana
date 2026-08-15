@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use nirivana_ipc::niri_ipc::{Action, Event, Request, Response};
+use clap::{Args, Parser, Subcommand};
+use nirivana_ipc::niri_ipc::{Action, Event, Request, Response, WorkspaceReferenceArg};
 use nirivana_ipc::{IpcClient, SocketClient};
 use nirivana_model::Model;
 
@@ -55,6 +55,30 @@ enum TestTarget {
     ///
     /// Destructive. Used by the restore test cycle; not for normal use.
     CloseWindows,
+    /// Spawn one application and place its window.
+    ///
+    /// Used by the restore test cycle to verify a spawned window lands on a
+    /// target workspace, sized as recorded, without stealing focus.
+    Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+struct RestoreArgs {
+    /// The app_id of the window to place.
+    #[arg(long)]
+    app_id: String,
+    /// The target workspace index to move the window to.
+    #[arg(long, default_value_t = 1)]
+    workspace_index: u8,
+    /// The recorded window width as a percentage of the working area.
+    #[arg(long)]
+    width_pct: Option<f64>,
+    /// The recorded window height as a percentage of the working area.
+    #[arg(long)]
+    height_pct: Option<f64>,
+    /// The command to spawn, as a single string (split on whitespace).
+    #[arg(long, required = true)]
+    command: String,
 }
 
 fn main() -> ExitCode {
@@ -219,6 +243,42 @@ fn close_windows() -> Result<(), Box<dyn std::error::Error>> {
 fn test(target: TestTarget) -> Result<(), Box<dyn std::error::Error>> {
     match target {
         TestTarget::CloseWindows => close_windows(),
+        TestTarget::Restore(args) => restore_one(args),
+    }
+}
+
+/// Spawn one application and place its window on the target workspace.
+fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let command: Vec<String> = args.command.split_whitespace().map(String::from).collect();
+    if command.is_empty() {
+        return Err("empty command".into());
+    }
+
+    let mut actions = SocketClient::connect()?;
+    let mut events = SocketClient::connect()?;
+    events.subscribe()?;
+
+    let placement = nirivana_restore::Placement {
+        app_id: args.app_id,
+        command,
+        workspace: WorkspaceReferenceArg::Index(args.workspace_index),
+        size: match (args.width_pct, args.height_pct) {
+            (Some(w), Some(h)) => Some((w / 100.0, h / 100.0)),
+            _ => None,
+        },
+    };
+
+    match nirivana_restore::spawn_and_place(&mut actions, &mut events, &placement)? {
+        nirivana_restore::PlaceOutcome::Placed { window_id } => {
+            println!(
+                "placed window {window_id} on workspace {}",
+                args.workspace_index
+            );
+            Ok(())
+        }
+        nirivana_restore::PlaceOutcome::StreamEnded => {
+            Err("event stream ended before the window appeared".into())
+        }
     }
 }
 

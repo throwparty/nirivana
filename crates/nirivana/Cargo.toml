@@ -9,6 +9,7 @@ nirivana-ipc = { path = "../nirivana-ipc" }
 nirivana-model = { path = "../nirivana-model" }
 nirivana-launch = { path = "../nirivana-launch" }
 nirivana-snapshot = { path = "../nirivana-snapshot" }
+nirivana-restore = { path = "../nirivana-restore" }
 clap = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }

@@ -1,0 +1,22 @@
+sequenceDiagram
+    participant N as niri compositor
+    participant D as nirivana daemon
+    D->>N: connect, request event-stream
+    N-->>D: full state up-front + WindowOpenedOrChanged
+    Note over D: model updated, mark dirty
+    loop every interval (300s default) while dirty
+        D->>D: write snapshot atomically
+    end
+    rect rgb(240,240,255)
+    Note over D,N: restore (snapshot / restore subcommands)
+    D->>D: load snapshot, resolve launch commands
+    loop for each application record
+        D->>N: action spawn &lt;command&gt;
+    end
+    loop for each appearing window
+        N-->>D: WindowOpenedOrChanged
+        D->>D: match window to pending record (FIFO by app_id)
+        D->>N: move-window-to-workspace (focus: false)
+        D->>N: set window size / floating state
+    end
+    end

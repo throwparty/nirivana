@@ -1,0 +1,32 @@
+flowchart LR
+    subgraph Niri
+        S[Niri IPC socket]
+    end
+    subgraph Nirivana
+        CLI[cli: daemon / snapshot / close-windows / restore]
+        IPC[ipc: tolerant JSON-lines client]
+        MODEL[model: session state]
+        SNAP[snapshot: versioned document]
+        LAUNCH[launch: exe inference + overrides]
+        RESTORE[restore: spawn + match + move]
+        CFG[config: interval, overrides]
+        TK[testkit: mock IpcClient]
+    end
+    subgraph FS
+        SS[(session.json)]
+        CF[(config.toml)]
+        PROC[/proc/&lt;pid&gt;/exe]
+    end
+    S <--> IPC
+    CLI --> IPC
+    CLI --> CFG
+    IPC --> MODEL
+    MODEL --> SNAP
+    SNAP --> SS
+    CFG --> LAUNCH
+    PROC --> LAUNCH
+    LAUNCH --> RESTORE
+    RESTORE --> IPC
+    RESTORE --> SNAP
+    MODEL --> RESTORE
+    TK -. unit tests .-> IPC

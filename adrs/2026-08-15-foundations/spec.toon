@@ -1,0 +1,49 @@
+title: Nirivana Session Management
+status: draft
+created: 2026-08-15
+author: Luke Carrier
+context: "Nirivana is a daemon that runs alongside the Niri window manager, connected to its IPC interface, and provides session management: it periodically snapshots outputs, their workspaces, and the windows on them (and the applications that spawned those windows), and on demand relaunches and repositions applications. This ADR records the capture model, the session document schema, and the restore strategy. Key design decisions were reached through the align process and grounded in research against a live niri IPC socket.\n\nPrior art is nirinit's session.json: a flat, denormalised list of windows, each repeating launch_command and workspace fields. It cannot represent one launch that produces several windows (e.g. a browser). Nirivana instead normalises the document into outputs, workspaces, applications, and windows. An application instance is the set of windows sharing one pid, since niri exposes pid per window and real sessions group windows this way (one firefox process owns five windows; a single-process ghostty owns five more).\n\nNiri's IPC does not expose launch commands, so the default launch command is inferred from /proc/<pid>/exe; per-app_id configuration overrides route to custom commands and support application-specific restore behaviour. Because niri has no spawn-at-workspace action, restore spawns applications on the current workspace and moves each appearing window to its recorded workspace with focus: false, so the user is never exposed to workspace switches.\n\n{{mermaid: restore-sequence.mmd}}"
+problem: Niri provides no session management, and prior art (nirinit) records sessions in a flat format that cannot represent multi-window applications or survive executable changes between upgrades.
+goals[4]:
+  - Normalised, versioned session document keyed outputs -> workspaces -> windows, with applications stored separately
+  - Event-driven capture with infrequent disk writes (model changes committed at most once per interval)
+  - Reliable restore both into a fresh session and into the current session, driven by testable CLI subcommands
+  - One launch per application instance, with multi-window applications positioned as their windows appear
+nonGoals[4]:
+  - Managing niri configuration, key bindings, or startup spawns
+  - Persisting or restoring window titles
+  - Restoring exact pixel positions of floating windows in v1
+  - Capturing or restoring the argument vector of launched applications (only the executable path is inferred)
+requirements[9]{id,title,slug,description}:
+  FR-001,Snapshot session state,snapshot-session-state,"Capture the full session state from the niri IPC interface: outputs, workspaces keyed by (output name, per-output workspace index), windows, and application instances."
+  FR-002,Event-driven model,event-driven-model,"While running as a daemon, subscribe to the niri event stream and maintain an in-memory model of the session; never poll niri for state."
+  FR-003,Debounced atomic writes,debounced-snapshot-writes,"Write the snapshot document to disk at most once per configured interval (default 300s) and only when the model has changed; write atomically via temporary file and rename."
+  FR-004,Launch command inference,launch-command-inference,"By default, derive the launch command for an application instance from the real executable path of the process that owns its windows, via /proc/<pid>/exe."
+  FR-005,Per-app launch command overrides,launch-command-overrides,"The configuration maps app_id values to custom launch commands; overrides take precedence over inference and enable application-specific restore behaviour."
+  FR-006,Restore without focus stealing,restore-without-focus-stealing,"Restore launches each recorded application once, then as each window appears positions it on its recorded output and workspace (creating or renaming workspaces as needed) using moves that never change the focused workspace (focus: false)."
+  FR-007,Window-to-application matching,window-application-matching,"Match windows that appear after a launch to the oldest pending application record with the same app_id (FIFO); leave unmatched or unexpected windows untouched."
+  FR-008,CLI subcommands,cli-subcommands,"Expose subcommands alongside daemon mode: snapshot (write current session state to disk), close-windows (close all open windows), and restore (recreate a snapshot's state in the current session)."
+  FR-009,Restore failure tolerance,restore-failure-tolerance,"If a launched application does not produce its recorded windows within a timeout, continue restoring the remaining applications and report the failure."
+nonFunctional[5]{id,title,slug,description}:
+  NFR-001,Capture efficiency,capture-efficiency,"No disk write more often than the configured interval and no IPC polling; the model is only ever derived from the event stream."
+  NFR-002,Focus stability,focus-stability,"Restoring must never change the user's focused workspace or output; all placement happens with focus-preserving moves."
+  NFR-003,Testability,testability,"Core logic (model folding, launch inference, matching, restore planning) runs against a mock IPC transport imitating the niri interface; integration runs against a real nested niri session as a winit window."
+  NFR-004,Schema versioning,schema-versioning,"Snapshot documents carry a schema version; readers tolerate unknown fields and variants for forward compatibility, matching niri-ipc's own compatibility stance."
+  NFR-005,Idempotent restore,idempotent-restore,"Restoring from the same snapshot twice yields the same end state; restore only manages windows it launched."
+acceptance[7]{id,title,slug,description}:
+  AC-001,Snapshot write cadence,snapshot-write-cadence,"With a model change present, a snapshot is written no more than once per interval; with no change, nothing is written between intervals."
+  AC-002,Capture round-trip,capture-round-trip,"After snapshot, then close-windows, then restore, niri msg --json windows matches the snapshot's windows by output, workspace, application, and size."
+  AC-003,Multi-window single launch,multi-window-single-launch,"An application with several windows (e.g. a browser) is restored with a single launch, with each window placed on its recorded workspace."
+  AC-004,Focus preservation,focus-preservation,"The focused workspace never changes during a restore."
+  AC-005,Override routing,override-routing,"With an app_id-to-command override in the configuration, restore launches the overridden command rather than the inferred executable."
+  AC-006,Unmatched windows left alone,unmatched-windows-left-alone,"Windows that appear during restore but are not in the snapshot are left untouched."
+  AC-007,Fresh-session restore,fresh-session-restore,"Restore against a fresh niri session recreates workspaces (including recorded names) and places windows, matching the snapshot's workspace identity."
+edgeCases[8]{id,title,slug,description}:
+  EC-001,Unattributable windows,unattributable-windows,"Windows without a pid (e.g. xdg-desktop-portal dialogs) are excluded from the snapshot and never restored, since no launch command or instance can be attributed to them."
+  EC-002,Shared app_id,shared-app-id,"Two application records with the same app_id (e.g. two browser profiles) are matched by FIFO; if matching remains ambiguous, restore proceeds and logs the ambiguity."
+  EC-003,Single-instance applications,single-instance-applications,"Relaunching a single-instance application (e.g. ghostty --gtk-single-instance) may not open new windows; the windows it does open are assigned to pending records in order and any shortfall is reported."
+  EC-004,Missing output,missing-output,"If a recorded output is not connected at restore time, its workspaces are skipped and reported rather than guessed onto another output."
+  EC-005,Failed launch,failed-launch,"A launch that never yields its recorded windows within the timeout is abandoned, reported, and the restore continues."
+  EC-006,Extra windows,extra-windows,"Windows appearing during restore with no matching pending record are left in place."
+  EC-007,Stale executable paths,stale-executable-paths,"Inferred executable paths under /nix/store or similar immutable stores may not exist after an upgrade; the configuration override is the supported remedy, and restore skips applications whose resolved command no longer exists."
+  EC-008,Stale snapshot,stale-snapshot,"Restoring a snapshot into a session that already contains windows leaves pre-existing windows alone and only manages the windows it launches."

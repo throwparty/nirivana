@@ -17,12 +17,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use nirivana_config::Config;
 use nirivana_ipc::niri_ipc::{
     Action, Event, Request, Response, SizeChange, Window, Workspace, WorkspaceReferenceArg,
 };
-use nirivana_ipc::{Error, IpcClient};
+use nirivana_ipc::{Error, IpcClient, PollEvent};
 use nirivana_launch::resolve_command;
 use nirivana_snapshot::SnapshotDocument;
 
@@ -81,10 +83,20 @@ pub enum DistributeOutcome {
         /// Number of recorded placements.
         total: usize,
     },
+    /// The per-application placement timeout elapsed before all placements
+    /// were filled (FR-009, EC-005).
+    TimedOut {
+        /// Number of windows placed before the deadline.
+        placed: usize,
+        /// Number of recorded placements.
+        total: usize,
+    },
 }
 
 /// Spawn `launch.command` once and distribute its windows to the recorded
-/// placements FIFO by `app_id`.
+/// placements FIFO by `app_id`, waiting at most `timeout` for the first of each
+/// placement's windows (per-application placement timeout, FR-009). Any window
+/// that appears after the deadline is left for the outermost guard.
 ///
 /// `actions` stays in request mode for the Spawn/move/size requests; `events`
 /// is a second connection dedicated to the event stream (niri stops reading
@@ -94,23 +106,30 @@ pub fn spawn_and_distribute(
     actions: &mut impl IpcClient,
     events: &mut impl IpcClient,
     launch: &Launch,
+    timeout: Duration,
 ) -> Result<DistributeOutcome, Error> {
     spawn(actions, &launch.command)?;
 
     let total = launch.placements.len();
     let mut placed = 0;
+    let deadline = Instant::now() + timeout;
     while placed < total {
-        match events.next_event()? {
-            Some(Event::WindowOpenedOrChanged { window })
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(DistributeOutcome::TimedOut { placed, total });
+        }
+        match events.poll_event(remaining)? {
+            PollEvent::Event(Event::WindowOpenedOrChanged { window })
                 if window.app_id.as_deref() == Some(&launch.app_id) =>
             {
                 place(actions, &window, &launch.placements[placed])?;
                 placed += 1;
             }
-            Some(_) => continue,
-            None => {
+            PollEvent::Event(_) => continue,
+            PollEvent::Eof => {
                 return Ok(DistributeOutcome::StreamEnded { placed, total });
             }
+            PollEvent::TimedOut => continue,
         }
     }
 
@@ -257,6 +276,12 @@ pub enum LaunchOutcome {
         /// Why the application was skipped.
         reason: String,
     },
+    /// The application failed to launch or place windows (a niri request error),
+    /// so the run continued without it.
+    Failed {
+        /// Why the application failed.
+        reason: String,
+    },
 }
 
 /// The outcome of restoring one recorded application.
@@ -275,6 +300,8 @@ pub struct LaunchReport {
 pub struct RestoreReport {
     /// Number of workspace reconstruction actions issued.
     pub reconstructed_workspaces: usize,
+    /// Recorded workspaces skipped because their output was not connected.
+    pub skipped_workspaces: Vec<String>,
     /// Per-application outcomes, in snapshot order.
     pub launches: Vec<LaunchReport>,
 }
@@ -304,20 +331,32 @@ pub fn restore<E: Fn(&str) -> bool>(
     config: &Config,
     exists: E,
 ) -> Result<RestoreReport, Error> {
-    let recorded: Vec<RecordedWorkspace> = doc
-        .workspaces
-        .iter()
-        .flat_map(|(output, by_index)| {
-            by_index
-                .iter()
-                .map(move |(&index, record)| RecordedWorkspace {
+    let connected: HashSet<String> = match actions.request(Request::Outputs)? {
+        Response::Outputs(outputs) => outputs.keys().cloned().collect(),
+        other => {
+            return Err(Error::Niri(format!(
+                "unexpected response to Outputs: {other:?}"
+            )))
+        }
+    };
+
+    let mut recorded: Vec<RecordedWorkspace> = Vec::new();
+    let mut skipped_workspaces: Vec<String> = Vec::new();
+    for (output, by_index) in &doc.workspaces {
+        for (&index, record) in by_index {
+            if connected.contains(output.as_str()) {
+                recorded.push(RecordedWorkspace {
                     id: record.id,
                     index,
                     name: record.name.clone(),
                     output: output.clone(),
-                })
-        })
-        .collect();
+                });
+            } else {
+                skipped_workspaces.push(format!("{}/{}", output, record.id));
+            }
+        }
+    }
+    skipped_workspaces.sort_unstable();
 
     let live = match actions.request(Request::Workspaces)? {
         Response::Workspaces(workspaces) => workspaces,
@@ -330,6 +369,8 @@ pub fn restore<E: Fn(&str) -> bool>(
     let reconstructed_workspaces = reconstruct_workspaces(actions, &recorded, &live)?;
 
     events.subscribe()?;
+
+    let timeout = Duration::from_secs(config.restore_timeout_secs);
 
     let mut launches = Vec::new();
     for app in &doc.applications {
@@ -384,10 +425,10 @@ pub fn restore<E: Fn(&str) -> bool>(
         let placements: Vec<Placement> = app
             .window_ids
             .iter()
-            .filter_map(|window_id| placement_for(doc, *window_id))
+            .filter_map(|window_id| placement_for(doc, *window_id, &connected))
             .collect();
 
-        let outcome = spawn_and_distribute(
+        let outcome = match spawn_and_distribute(
             actions,
             events,
             &Launch {
@@ -395,7 +436,20 @@ pub fn restore<E: Fn(&str) -> bool>(
                 command,
                 placements,
             },
-        )?;
+            timeout,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                launches.push(LaunchReport {
+                    app_id: Some(app_id.clone()),
+                    command: Some(raw_command.clone()),
+                    outcome: LaunchOutcome::Failed {
+                        reason: format!("{e}"),
+                    },
+                });
+                continue;
+            }
+        };
         launches.push(LaunchReport {
             app_id: Some(app_id.clone()),
             command: Some(raw_command.clone()),
@@ -405,13 +459,22 @@ pub fn restore<E: Fn(&str) -> bool>(
 
     Ok(RestoreReport {
         reconstructed_workspaces,
+        skipped_workspaces,
         launches,
     })
 }
 
 /// The placement for a recorded window: its workspace by stable id, sized as a
 /// proportion of the owning output's working area.
-fn placement_for(doc: &SnapshotDocument, window_id: u64) -> Option<Placement> {
+///
+/// Windows whose workspace lives on an output that is not connected at restore
+/// time get no placement; they are left wherever they appear rather than moved
+/// onto a guessed output (EC-004).
+fn placement_for(
+    doc: &SnapshotDocument,
+    window_id: u64,
+    connected: &HashSet<String>,
+) -> Option<Placement> {
     let window = doc.windows.get(&window_id)?;
     let workspace_id = window.workspace_id?;
     let output = doc.workspaces.iter().find_map(|(out, by_index)| {
@@ -420,6 +483,9 @@ fn placement_for(doc: &SnapshotDocument, window_id: u64) -> Option<Placement> {
             .find(|record| record.id == workspace_id)
             .map(|_| out.as_str())
     })?;
+    if !connected.contains(output) {
+        return None;
+    }
     Some(Placement {
         workspace: WorkspaceReferenceArg::Id(workspace_id),
         size: window_proportion(doc, output, window),
@@ -472,6 +538,24 @@ mod tests {
         true
     }
 
+    fn test_timeout() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn reply_outputs(actions: &mut MockIpc, names: &[&str]) {
+        use std::collections::HashMap as Map;
+        actions.reply(Response::Outputs(
+            names
+                .iter()
+                .map(|n| (n.to_string(), output(n)))
+                .collect::<Map<_, _>>(),
+        ));
+    }
+
+    fn all_connected() -> HashSet<String> {
+        HashSet::from(["eDP-1".to_string()])
+    }
+
     #[test]
     fn distributes_windows_fifo_to_recorded_placements() {
         let mut actions = MockIpc::new();
@@ -490,8 +574,13 @@ mod tests {
             Some(1),
         )));
 
-        let outcome =
-            spawn_and_distribute(&mut actions, &mut events, &launch(placements(&[3, 5]))).unwrap();
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3, 5])),
+            test_timeout(),
+        )
+        .unwrap();
 
         assert_eq!(
             outcome,
@@ -548,8 +637,13 @@ mod tests {
             Some(1),
         )));
 
-        let outcome =
-            spawn_and_distribute(&mut actions, &mut events, &launch(placements(&[3, 5]))).unwrap();
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3, 5])),
+            test_timeout(),
+        )
+        .unwrap();
 
         assert_eq!(
             outcome,
@@ -589,8 +683,13 @@ mod tests {
             Some(1),
         )));
 
-        let outcome =
-            spawn_and_distribute(&mut actions, &mut events, &launch(placements(&[3, 5]))).unwrap();
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3, 5])),
+            test_timeout(),
+        )
+        .unwrap();
 
         assert_eq!(
             outcome,
@@ -613,8 +712,13 @@ mod tests {
             Some(1),
         )));
 
-        let outcome =
-            spawn_and_distribute(&mut actions, &mut events, &launch(placements(&[3]))).unwrap();
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3])),
+            test_timeout(),
+        )
+        .unwrap();
 
         assert_eq!(
             outcome,
@@ -646,7 +750,9 @@ mod tests {
         let mut events = MockIpc::new();
         events.subscribe().unwrap();
 
-        let outcome = spawn_and_distribute(&mut actions, &mut events, &launch(vec![])).unwrap();
+        let outcome =
+            spawn_and_distribute(&mut actions, &mut events, &launch(vec![]), test_timeout())
+                .unwrap();
 
         assert_eq!(
             outcome,
@@ -837,6 +943,7 @@ mod tests {
     #[test]
     fn restore_reconstructs_workspaces_before_spawn_and_places_windows() {
         let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
         actions.reply(Response::Workspaces(vec![
             workspace(1, 1, Some("other"), "eDP-1"),
             workspace(2, 0, Some("web"), "eDP-1"),
@@ -915,7 +1022,8 @@ mod tests {
             .expect("Spawn issued");
         for request in &requests[..spawn_at] {
             match request {
-                Request::Workspaces
+                Request::Outputs
+                | Request::Workspaces
                 | Request::Action(Action::MoveWorkspaceToMonitor { .. })
                 | Request::Action(Action::MoveWorkspaceToIndex { .. })
                 | Request::Action(Action::SetWorkspaceName { .. }) => {}
@@ -937,6 +1045,7 @@ mod tests {
     #[test]
     fn restore_skips_applications_without_command_or_app_id() {
         let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
         actions.reply(Response::Workspaces(vec![workspace(
             1,
             0,
@@ -1016,7 +1125,8 @@ mod tests {
             )]),
         );
 
-        let placement = placement_for(&doc, 40).expect("placement for recorded window");
+        let placement =
+            placement_for(&doc, 40, &all_connected()).expect("placement for recorded window");
 
         assert!(matches!(placement.workspace, WorkspaceReferenceArg::Id(1)));
         // 800x600 window on a 1920x1200 output (logical scale 1.0).
@@ -1031,12 +1141,14 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            restore_timeout_secs: 30,
         }
     }
 
     #[test]
     fn restore_launches_configured_override_not_inferred_command() {
         let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
         actions.reply(Response::Workspaces(vec![workspace(
             1,
             0,
@@ -1099,6 +1211,7 @@ mod tests {
     #[test]
     fn restore_skips_application_whose_executable_is_gone() {
         let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
         actions.reply(Response::Workspaces(vec![workspace(
             1,
             0,
@@ -1168,6 +1281,7 @@ mod tests {
     #[test]
     fn restore_applies_override_then_checks_existence() {
         let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
         actions.reply(Response::Workspaces(vec![workspace(
             1,
             0,
@@ -1205,6 +1319,434 @@ mod tests {
             LaunchOutcome::Distributed(DistributeOutcome::Distributed {
                 placed: 0,
                 total: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn abandons_launch_that_never_yields_windows_within_timeout() {
+        let mut actions = MockIpc::new();
+        let mut events = MockIpc::new();
+        events.subscribe().unwrap();
+        events.stays_open();
+
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3, 5])),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            DistributeOutcome::TimedOut {
+                placed: 0,
+                total: 2
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_counts_windows_already_placed() {
+        let mut actions = MockIpc::new();
+        let mut events = MockIpc::new();
+        events.subscribe().unwrap();
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(1),
+        )));
+        events.stays_open();
+
+        // Two placements, one window arrives; the deadline then passes.
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3, 5])),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            DistributeOutcome::TimedOut {
+                placed: 1,
+                total: 2
+            }
+        );
+    }
+
+    #[test]
+    fn restore_reports_disconnected_output_workspaces_and_skips_them() {
+        let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        let mut events = MockIpc::new();
+
+        // Recorded layout has a workspace on an output that is no longer
+        // connected; it must be skipped and reported, not guessed elsewhere.
+        let mut doc = doc_with(
+            vec![
+                (
+                    "eDP-1".into(),
+                    0,
+                    WorkspaceRecord {
+                        id: 1,
+                        name: None,
+                        window_ids: vec![],
+                    },
+                ),
+                (
+                    "HDMI-A-1".into(),
+                    0,
+                    WorkspaceRecord {
+                        id: 2,
+                        name: None,
+                        window_ids: vec![50],
+                    },
+                ),
+            ],
+            vec![ApplicationRecord {
+                app_id: Some("ghostty".into()),
+                launch_command: Some("/usr/bin/ghostty".into()),
+                window_ids: vec![50],
+            }],
+        );
+        mark_ghostty(&mut doc, 50, 2);
+
+        let report = restore(
+            &mut actions,
+            &mut events,
+            &doc,
+            &Config::default(),
+            always_exists,
+        )
+        .unwrap();
+
+        assert_eq!(report.skipped_workspaces, vec!["HDMI-A-1/2".to_string()]);
+        assert!(
+            report
+                .launches
+                .iter()
+                .all(|l| matches!(l.outcome, LaunchOutcome::Distributed(_))),
+            "the app still launches; only the missing-output placement is dropped"
+        );
+        // No reconstruction action targets the disconnected output.
+        assert!(
+            actions
+                .requests()
+                .iter()
+                .all(|r| !matches!(r, Request::Action(Action::MoveWorkspaceToMonitor { .. }))),
+            "no workspace should be moved to a disconnected output"
+        );
+        // No window is moved to the disconnected output's workspace.
+        assert!(
+            actions.requests().iter().all(|r| {
+                !matches!(
+                    r,
+                    Request::Action(Action::MoveWindowToWorkspace {
+                        reference: WorkspaceReferenceArg::Id(2),
+                        ..
+                    })
+                )
+            }),
+            "no window should be placed on the disconnected output's workspace"
+        );
+    }
+
+    #[test]
+    fn shared_app_id_assigns_windows_fifo_across_records() {
+        let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
+        actions.reply(Response::Workspaces(vec![
+            workspace(1, 0, None::<String>, "eDP-1"),
+            workspace(2, 1, None::<String>, "eDP-1"),
+        ]));
+        let mut events = MockIpc::new();
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(1),
+        )));
+        events.event(window_opened_or_changed(window(
+            41,
+            "ghostty",
+            Some(10),
+            Some(2),
+        )));
+
+        // Two records share app_id "ghostty"; the first appearing window goes
+        // to the oldest pending record (FIFO, EC-002).
+        let mut doc = doc_with(
+            vec![
+                (
+                    "eDP-1".into(),
+                    0,
+                    WorkspaceRecord {
+                        id: 1,
+                        name: None,
+                        window_ids: vec![40],
+                    },
+                ),
+                (
+                    "eDP-1".into(),
+                    1,
+                    WorkspaceRecord {
+                        id: 2,
+                        name: None,
+                        window_ids: vec![41],
+                    },
+                ),
+            ],
+            vec![
+                ApplicationRecord {
+                    app_id: Some("ghostty".into()),
+                    launch_command: Some("/usr/bin/ghostty".into()),
+                    window_ids: vec![40],
+                },
+                ApplicationRecord {
+                    app_id: Some("ghostty".into()),
+                    launch_command: Some("/usr/bin/ghostty".into()),
+                    window_ids: vec![41],
+                },
+            ],
+        );
+        mark_ghostty(&mut doc, 40, 1);
+        mark_ghostty(&mut doc, 41, 2);
+
+        let report = restore(
+            &mut actions,
+            &mut events,
+            &doc,
+            &Config::default(),
+            always_exists,
+        )
+        .unwrap();
+
+        assert_eq!(report.launches.len(), 2);
+        for launch in &report.launches {
+            assert!(matches!(
+                &launch.outcome,
+                LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                    placed: 1,
+                    total: 1
+                })
+            ));
+        }
+        let moves: Vec<_> = actions
+            .requests()
+            .iter()
+            .filter_map(|r| match r {
+                Request::Action(Action::MoveWindowToWorkspace {
+                    window_id,
+                    reference,
+                    ..
+                }) => Some((*window_id, reference.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves[0].1, WorkspaceReferenceArg::Id(1));
+        assert_eq!(moves[1].1, WorkspaceReferenceArg::Id(2));
+    }
+
+    #[test]
+    fn single_instance_shortfall_is_reported_and_restore_continues() {
+        let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
+        actions.reply(Response::Workspaces(vec![
+            workspace(1, 0, None::<String>, "eDP-1"),
+            workspace(2, 1, None::<String>, "eDP-1"),
+        ]));
+        let mut events = MockIpc::new();
+        // The single-instance app opens only one of its two recorded windows.
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(1),
+        )));
+
+        let mut doc = doc_with(
+            vec![
+                (
+                    "eDP-1".into(),
+                    0,
+                    WorkspaceRecord {
+                        id: 1,
+                        name: None,
+                        window_ids: vec![40],
+                    },
+                ),
+                (
+                    "eDP-1".into(),
+                    1,
+                    WorkspaceRecord {
+                        id: 2,
+                        name: None,
+                        window_ids: vec![41],
+                    },
+                ),
+            ],
+            vec![
+                ApplicationRecord {
+                    app_id: Some("ghostty".into()),
+                    launch_command: Some("/usr/bin/ghostty".into()),
+                    window_ids: vec![40, 41],
+                },
+                ApplicationRecord {
+                    app_id: Some("zed".into()),
+                    launch_command: Some("/usr/bin/zed".into()),
+                    window_ids: vec![],
+                },
+            ],
+        );
+        mark_ghostty(&mut doc, 40, 1);
+        mark_ghostty(&mut doc, 41, 2);
+
+        let report = restore(
+            &mut actions,
+            &mut events,
+            &doc,
+            &Config::default(),
+            always_exists,
+        )
+        .unwrap();
+
+        assert_eq!(report.launches.len(), 2);
+        assert!(matches!(
+            &report.launches[0].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::StreamEnded {
+                placed: 1,
+                total: 2
+            })
+        ));
+        assert!(matches!(
+            &report.launches[1].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                placed: 0,
+                total: 0
+            })
+        ));
+        let spawns = actions
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, Request::Action(Action::Spawn { .. })))
+            .count();
+        assert_eq!(spawns, 2, "restore continues to the next application");
+    }
+
+    #[test]
+    fn restore_continues_when_a_spawn_or_place_request_fails() {
+        let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        // The first Spawn request is rejected by niri.
+        actions.push_reply(Err(Error::Niri("spawn rejected".into())));
+        let mut events = MockIpc::new();
+
+        let doc = doc_with(
+            vec![(
+                "eDP-1".into(),
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![],
+                },
+            )],
+            vec![
+                ApplicationRecord {
+                    app_id: Some("ghostty".into()),
+                    launch_command: Some("/usr/bin/ghostty".into()),
+                    window_ids: vec![],
+                },
+                ApplicationRecord {
+                    app_id: Some("zed".into()),
+                    launch_command: Some("/usr/bin/zed".into()),
+                    window_ids: vec![],
+                },
+            ],
+        );
+
+        let report = restore(
+            &mut actions,
+            &mut events,
+            &doc,
+            &Config::default(),
+            always_exists,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            &report.launches[0].outcome,
+            LaunchOutcome::Failed { reason } if reason.contains("spawn rejected")
+        ));
+        assert!(matches!(
+            &report.launches[1].outcome,
+            LaunchOutcome::Distributed(_)
+        ));
+        let spawns = actions
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, Request::Action(Action::Spawn { .. })))
+            .count();
+        assert_eq!(spawns, 2, "a failed launch does not abort the restore");
+    }
+
+    #[test]
+    fn restore_timeout_from_config_is_used() {
+        let mut actions = MockIpc::new();
+        reply_outputs(&mut actions, &["eDP-1"]);
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        let mut events = MockIpc::new();
+
+        let mut doc = doc_with(
+            vec![(
+                "eDP-1".into(),
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![40],
+                },
+            )],
+            vec![ApplicationRecord {
+                app_id: Some("ghostty".into()),
+                launch_command: Some("/usr/bin/ghostty".into()),
+                window_ids: vec![40],
+            }],
+        );
+        mark_ghostty(&mut doc, 40, 1);
+        let config = Config {
+            restore_timeout_secs: 0,
+            ..Config::default()
+        };
+
+        let report = restore(&mut actions, &mut events, &doc, &config, always_exists).unwrap();
+
+        assert!(matches!(
+            &report.launches[0].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::TimedOut {
+                placed: 0,
+                total: 1
             })
         ));
     }

@@ -8,11 +8,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use niri_ipc::{Event, Reply, Request, Response};
 
 use crate::error::Error;
-use crate::IpcClient;
+use crate::{IpcClient, PollEvent};
 
 /// Name of the environment variable containing the niri IPC socket path.
 pub const SOCKET_PATH_ENV: &str = "NIRI_SOCKET";
@@ -91,5 +92,38 @@ impl IpcClient for SocketClient {
         }
         let event = serde_json::from_str(&buf)?;
         Ok(Some(event))
+    }
+
+    fn poll_event(&mut self, timeout: Duration) -> Result<PollEvent, Error> {
+        if !self.subscribed {
+            return Err(Error::Socket("not subscribed to the event stream".into()));
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.reader
+                .get_mut()
+                .set_read_timeout(Some(timeout))
+                .map_err(Error::Io)?;
+            let mut buf = String::new();
+            match self.reader.read_line(&mut buf) {
+                Ok(0) => return Ok(PollEvent::Eof),
+                Ok(_) => {
+                    let event = serde_json::from_str(&buf)?;
+                    return Ok(PollEvent::Event(event));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Ok(PollEvent::TimedOut);
+                    }
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
     }
 }

@@ -13,7 +13,20 @@ pub use socket::SocketClient;
 /// Re-export of the niri protocol types the rest of the workspace uses.
 pub use niri_ipc;
 
+use std::time::Duration;
+
 use niri_ipc::{Event, Request, Response};
+
+/// The result of a time-bounded [`IpcClient::poll_event`].
+#[derive(Debug)]
+pub enum PollEvent {
+    /// A full event line was read.
+    Event(Event),
+    /// The stream ended (niri exited or the socket closed).
+    Eof,
+    /// No event arrived within the requested timeout.
+    TimedOut,
+}
 
 /// A client that can issue requests to a niri IPC endpoint.
 ///
@@ -33,4 +46,9 @@ pub trait IpcClient {
     /// Returns `None` when the stream ends (e.g. niri exited or the socket closed).
     /// Must be called only after [`Self::subscribe`] succeeded.
     fn next_event(&mut self) -> Result<Option<Event>, Error>;
+
+    /// Read the next event, waiting at most `timeout`.
+    ///
+    /// Must be called only after [`Self::subscribe`] succeeded.
+    fn poll_event(&mut self, timeout: Duration) -> Result<PollEvent, Error>;
 }

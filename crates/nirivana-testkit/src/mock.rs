@@ -2,9 +2,10 @@
 //! replies and events.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use nirivana_ipc::niri_ipc::{Event, Request, Response};
-use nirivana_ipc::{Error, IpcClient};
+use nirivana_ipc::{Error, IpcClient, PollEvent};
 
 /// A scripted [`IpcClient`] for unit tests.
 ///
@@ -16,6 +17,9 @@ pub struct MockIpc {
     replies: VecDeque<Result<Response, Error>>,
     events: VecDeque<Result<Event, Error>>,
     subscribed: bool,
+    /// When drained, `poll_event` reports `TimedOut` instead of `Eof`,
+    /// simulating a live stream that has simply gone quiet (timeout tests).
+    stays_open: bool,
 }
 
 impl Default for MockIpc {
@@ -32,7 +36,15 @@ impl MockIpc {
             replies: VecDeque::new(),
             events: VecDeque::new(),
             subscribed: false,
+            stays_open: false,
         }
+    }
+
+    /// Keep the simulated event stream open after events are exhausted, so
+    /// [`IpcClient::poll_event`] reports [`PollEvent::TimedOut`] instead of the
+    /// stream ending.
+    pub fn stays_open(&mut self) {
+        self.stays_open = true;
     }
 
     /// Append a scripted reply, served to the next [`Self::request`] call.
@@ -90,6 +102,19 @@ impl IpcClient for MockIpc {
             event.map(Some)
         } else {
             Ok(None)
+        }
+    }
+
+    fn poll_event(&mut self, _timeout: Duration) -> Result<PollEvent, Error> {
+        if !self.subscribed {
+            return Err(Error::Socket("not subscribed to the event stream".into()));
+        }
+        if let Some(event) = self.events.pop_front() {
+            event.map(PollEvent::Event)
+        } else if self.stays_open {
+            Ok(PollEvent::TimedOut)
+        } else {
+            Ok(PollEvent::Eof)
         }
     }
 }

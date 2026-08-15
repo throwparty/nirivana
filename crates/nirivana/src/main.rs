@@ -269,8 +269,16 @@ fn restore(input: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             nirivana_restore::LaunchOutcome::Distributed(
                 nirivana_restore::DistributeOutcome::StreamEnded { placed, total },
             ) => println!("  {app}: event stream ended after {placed}/{total} window(s)"),
+            nirivana_restore::LaunchOutcome::Distributed(
+                nirivana_restore::DistributeOutcome::TimedOut { placed, total },
+            ) => {
+                println!("  {app}: timed out waiting for windows after {placed}/{total} window(s)")
+            }
             nirivana_restore::LaunchOutcome::Skipped { reason } => {
                 println!("  {app}: skipped ({reason})")
+            }
+            nirivana_restore::LaunchOutcome::Failed { reason } => {
+                println!("  {app}: failed ({reason})")
             }
         }
     }
@@ -321,7 +329,12 @@ fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
         }],
     };
 
-    match nirivana_restore::spawn_and_distribute(&mut actions, &mut events, &launch)? {
+    match nirivana_restore::spawn_and_distribute(
+        &mut actions,
+        &mut events,
+        &launch,
+        std::time::Duration::from_secs(30),
+    )? {
         nirivana_restore::DistributeOutcome::Distributed { placed, .. } => {
             println!(
                 "placed {placed} window(s) on workspace {}",
@@ -331,6 +344,10 @@ fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         nirivana_restore::DistributeOutcome::StreamEnded { placed, total } => Err(format!(
             "event stream ended before all {total} placements were filled ({placed} placed)"
+        )
+        .into()),
+        nirivana_restore::DistributeOutcome::TimedOut { placed, total } => Err(format!(
+            "timed out waiting for windows after {placed}/{total} placements were filled"
         )
         .into()),
     }

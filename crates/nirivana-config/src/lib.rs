@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 /// The configuration file contents.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Per-app_id launch command overrides.
     ///
@@ -22,6 +22,24 @@ pub struct Config {
     /// yields a no-op config.
     #[serde(default)]
     pub applications: HashMap<String, String>,
+    /// How long restore waits for an application's recorded windows before
+    /// abandoning it and continuing (FR-009, EC-005).
+    #[serde(default = "default_restore_timeout")]
+    pub restore_timeout_secs: u64,
+}
+
+/// Default restore per-application placement timeout: 30 seconds.
+fn default_restore_timeout() -> u64 {
+    30
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            applications: HashMap::new(),
+            restore_timeout_secs: default_restore_timeout(),
+        }
+    }
 }
 
 impl Config {

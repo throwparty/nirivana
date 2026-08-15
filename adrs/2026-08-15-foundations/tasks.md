@@ -158,7 +158,7 @@ Add the config file (TOML) with an [applications] map of app_id to launch comman
 | Depends On | T-011 |
 | References | launch-command-overrides,override-routing,stale-executable-paths |
 
-### T-013: Restore tolerance and edge cases
+### [x] T-013: Restore tolerance and edge cases
 
 Add per-application placement timeouts that report and continue; handle shared app_id and single-instance applications by ordered assignment with reported shortfalls; skip workspaces on disconnected outputs; harden failure paths.
 

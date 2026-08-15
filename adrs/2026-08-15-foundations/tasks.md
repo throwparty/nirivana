@@ -54,7 +54,7 @@ Implement the pure in-memory model (outputs seeded at connect and on demand; wor
 | Depends On | T-002,T-003 |
 | References | snapshot-session-state,event-driven-model |
 
-### T-005: Launch inference against real apps
+### [x] T-005: Launch inference against real apps
 
 Group captured windows by pid into application instances and infer each launch command from /proc/<pid>/exe. Unit tests use synthetic /proc fixtures. Include a subcommand that prints the would-be inferred applications for the live session so results can be eyeballed against the user's real applications.
 

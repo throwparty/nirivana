@@ -22,6 +22,8 @@ enum Command {
     },
     /// Dev check: folded model must equal a fresh request of windows, workspaces, outputs.
     Check,
+    /// Print the applications that would be inferred from the live session.
+    Infer,
 }
 
 #[derive(Subcommand)]
@@ -51,6 +53,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Probe { target } => probe(target),
         Command::Check => check(),
+        Command::Infer => infer(),
     }
 }
 
@@ -140,4 +143,21 @@ fn check() -> Result<(), Box<dyn std::error::Error>> {
 
 fn json_value<T: serde::Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+}
+
+/// Print the application instances that would be inferred from the live session.
+fn infer() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = SocketClient::connect()?;
+    let windows = match client.request(Request::Windows)? {
+        Response::Windows(windows) => windows,
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+
+    let mut model = Model::new();
+    model.fold(Event::WindowsChanged { windows });
+
+    let resolver = nirivana_launch::ProcResolver::new();
+    let instances = nirivana_launch::infer_instances(&model, &resolver);
+    println!("{}", serde_json::to_string_pretty(&instances)?);
+    Ok(())
 }

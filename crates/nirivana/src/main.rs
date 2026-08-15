@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use nirivana_ipc::niri_ipc::{Event, Request, Response};
+use nirivana_ipc::niri_ipc::{Action, Event, Request, Response};
 use nirivana_ipc::{IpcClient, SocketClient};
 use nirivana_model::Model;
 
@@ -30,6 +30,11 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Destructive and experimental commands for the restore test cycle.
+    Test {
+        #[command(subcommand)]
+        target: TestTarget,
+    },
 }
 
 #[derive(Subcommand)]
@@ -42,6 +47,14 @@ enum ProbeTarget {
     Outputs,
     /// Print the event stream as events arrive.
     Events,
+}
+
+#[derive(Subcommand)]
+enum TestTarget {
+    /// Close every open window.
+    ///
+    /// Destructive. Used by the restore test cycle; not for normal use.
+    CloseWindows,
 }
 
 fn main() -> ExitCode {
@@ -61,6 +74,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Check => check(),
         Command::Infer => infer(),
         Command::Snapshot { output } => snapshot(output),
+        Command::Test { target } => test(target),
     }
 }
 
@@ -191,4 +205,86 @@ fn snapshot(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     nirivana_snapshot::write_atomic(&path, &doc)?;
     println!("snapshot written to {}", path.display());
     Ok(())
+}
+
+/// Close every open window.
+fn close_windows() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = SocketClient::connect()?;
+    let count = close_windows_with(&mut client)?;
+    println!("closed {count} windows");
+    Ok(())
+}
+
+/// Run a `test` subcommand.
+fn test(target: TestTarget) -> Result<(), Box<dyn std::error::Error>> {
+    match target {
+        TestTarget::CloseWindows => close_windows(),
+    }
+}
+
+/// Close every open window through the given client.
+fn close_windows_with(client: &mut impl IpcClient) -> Result<usize, Box<dyn std::error::Error>> {
+    let windows = match client.request(Request::Windows)? {
+        Response::Windows(windows) => windows,
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+    let count = windows.len();
+    for window in windows {
+        match client.request(Request::Action(Action::CloseWindow {
+            id: Some(window.id),
+        }))? {
+            Response::Handled => {}
+            other => return Err(format!("unexpected response: {other:?}").into()),
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nirivana_ipc::niri_ipc::Request;
+    use nirivana_testkit::fixtures::window;
+    use nirivana_testkit::mock::MockIpc;
+
+    #[test]
+    fn close_windows_requests_windows_and_closes_each() {
+        let mut mock = MockIpc::new();
+        mock.reply(Response::Windows(vec![
+            window(1, "ghostty", Some(10), Some(1)),
+            window(2, "zed", Some(11), Some(1)),
+            window(3, "firefox", Some(12), Some(2)),
+        ]));
+
+        let count = close_windows_with(&mut mock).unwrap();
+
+        assert_eq!(count, 3);
+        let requests = mock.requests();
+        assert!(matches!(requests[0], Request::Windows));
+        assert!(matches!(
+            requests[1],
+            Request::Action(Action::CloseWindow { id: Some(1) })
+        ));
+        assert!(matches!(
+            requests[2],
+            Request::Action(Action::CloseWindow { id: Some(2) })
+        ));
+        assert!(matches!(
+            requests[3],
+            Request::Action(Action::CloseWindow { id: Some(3) })
+        ));
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[test]
+    fn close_windows_with_no_windows_issues_only_windows_request() {
+        let mut mock = MockIpc::new();
+        mock.reply(Response::Windows(vec![]));
+
+        let count = close_windows_with(&mut mock).unwrap();
+
+        assert_eq!(count, 0);
+        assert_eq!(mock.requests().len(), 1);
+        assert!(matches!(mock.requests()[0], Request::Windows));
+    }
 }

@@ -141,6 +141,7 @@ dependencies = [
  "nirivana-launch",
  "nirivana-model",
  "nirivana-snapshot",
+ "nirivana-testkit",
  "serde",
  "serde_json",
 ]

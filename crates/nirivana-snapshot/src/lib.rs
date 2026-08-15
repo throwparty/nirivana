@@ -114,17 +114,24 @@ pub fn from_model(model: &Model, instances: &[ApplicationInstance]) -> SnapshotD
             .map(|w| w.id)
             .collect();
         window_ids.sort_unstable();
-        workspaces
-            .entry(output)
-            .or_default()
-            .insert(ws.idx, WorkspaceRecord { id: ws.id, name: ws.name.clone(), window_ids });
+        workspaces.entry(output).or_default().insert(
+            ws.idx,
+            WorkspaceRecord {
+                id: ws.id,
+                name: ws.name.clone(),
+                window_ids,
+            },
+        );
     }
 
     let applications = instances
         .iter()
         .map(|i| ApplicationRecord {
             app_id: first_app_id(model, &i.window_ids),
-            launch_command: i.launch_command.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            launch_command: i
+                .launch_command
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             window_ids: i.window_ids.clone(),
         })
         .collect();
@@ -156,7 +163,10 @@ pub fn load(path: impl AsRef<Path>) -> Result<SnapshotDocument, Error> {
 /// Write a document atomically via a temp file plus rename.
 pub fn write_atomic(path: impl AsRef<Path>, doc: &SnapshotDocument) -> Result<(), Error> {
     let path = path.as_ref();
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -214,7 +224,10 @@ mod tests {
 
         assert_eq!(doc.version, SCHEMA_VERSION);
         assert_eq!(doc.outputs.len(), 1);
-        assert_eq!(doc.workspaces["eDP-1"][&7].name.as_deref(), Some("nirivana"));
+        assert_eq!(
+            doc.workspaces["eDP-1"][&7].name.as_deref(),
+            Some("nirivana")
+        );
         assert_eq!(doc.workspaces["eDP-1"][&7].window_ids, vec![40]);
         assert_eq!(doc.applications.len(), 1);
         assert_eq!(doc.applications[0].window_ids, vec![40]);
@@ -249,7 +262,10 @@ mod tests {
 
         let json = serde_json::to_string_pretty(&doc).unwrap();
         let loaded: SnapshotDocument = serde_json::from_str(&json).unwrap();
-        assert_eq!(serde_json::to_value(loaded).unwrap(), serde_json::to_value(doc).unwrap());
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(doc).unwrap()
+        );
     }
 
     #[test]
@@ -291,7 +307,10 @@ mod tests {
 
         write_atomic(&path, &doc).unwrap();
         let loaded = load(&path).unwrap();
-        assert_eq!(serde_json::to_value(loaded).unwrap(), serde_json::to_value(doc).unwrap());
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(doc).unwrap()
+        );
 
         let entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()

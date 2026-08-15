@@ -28,7 +28,7 @@ Extend the client with an event stream reader: request EventStream and print eac
 | Depends On | T-001 |
 | References | event-driven-model |
 
-### T-003: Mock IPC transport and test fixtures
+### [x] T-003: Mock IPC transport and test fixtures
 
 Build the testing foundation: a scripted IpcClient implementation that replays recorded event sequences, captures issued actions, and can be asserted against; plus fixture factories for event scripts, window/workspace/output state, snapshot documents, and synthetic /proc trees. No live niri required.
 

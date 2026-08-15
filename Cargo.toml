@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nirivana-ipc", "crates/nirivana"]
+members = ["crates/nirivana-ipc", "crates/nirivana-testkit", "crates/nirivana"]
 
 [workspace.package]
 version = "0.1.0"

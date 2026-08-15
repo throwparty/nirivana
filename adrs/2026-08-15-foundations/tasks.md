@@ -171,7 +171,7 @@ Add per-application placement timeouts that report and continue; handle shared a
 | Depends On | T-011 |
 | References | restore-failure-tolerance,failed-launch,shared-app-id,single-instance-applications,missing-output |
 
-### T-014: Daemon capture loop
+### [x] T-014: Daemon capture loop
 
 Wire the daemon: connect the event stream, fold events into the model, and write the snapshot at most once per interval (default 300s, configurable) and only when the model changed. Unit tests verify write cadence against the mock.
 

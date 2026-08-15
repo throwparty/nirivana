@@ -1142,6 +1142,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             restore_timeout_secs: 30,
+            snapshot_interval_secs: 300,
         }
     }
 

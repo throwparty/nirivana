@@ -26,6 +26,10 @@ pub struct Config {
     /// abandoning it and continuing (FR-009, EC-005).
     #[serde(default = "default_restore_timeout")]
     pub restore_timeout_secs: u64,
+    /// Minimum time between daemon snapshot writes (FR-003). Only models whose
+    /// state changed since the previous interval produce a write.
+    #[serde(default = "default_snapshot_interval")]
+    pub snapshot_interval_secs: u64,
 }
 
 /// Default restore per-application placement timeout: 30 seconds.
@@ -33,11 +37,17 @@ fn default_restore_timeout() -> u64 {
     30
 }
 
+/// Default minimum interval between daemon snapshot writes: 5 minutes.
+fn default_snapshot_interval() -> u64 {
+    300
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             applications: HashMap::new(),
             restore_timeout_secs: default_restore_timeout(),
+            snapshot_interval_secs: default_snapshot_interval(),
         }
     }
 }
@@ -202,5 +212,29 @@ mod tests {
         let config = Config::default();
         assert!(config.applications.is_empty());
         let _ = Path::new("/tmp");
+    }
+
+    #[test]
+    fn snapshot_interval_and_timeout_default_when_absent() {
+        let path = tmp_path("interval");
+        fs::write(&path, "[applications]\ngateway = \"gateway -x\"\n").unwrap();
+
+        let config = load(&path).unwrap();
+
+        assert_eq!(config.restore_timeout_secs, 30);
+        assert_eq!(config.snapshot_interval_secs, 300);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_interval_is_parsed_when_present() {
+        let path = tmp_path("interval-custom");
+        fs::write(&path, "snapshot_interval_secs = 60\n").unwrap();
+
+        let config = load(&path).unwrap();
+
+        assert_eq!(config.snapshot_interval_secs, 60);
+        assert_eq!(config.restore_timeout_secs, 30);
+        fs::remove_file(&path).unwrap();
     }
 }

@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
-use nirivana_ipc::niri_ipc::{Action, Event, Request, Response, WorkspaceReferenceArg};
-use nirivana_ipc::{IpcClient, SocketClient};
+use nirivana_ipc::niri_ipc::{Action, Event, Output, Request, Response, WorkspaceReferenceArg};
+use nirivana_ipc::{IpcClient, PollEvent, SocketClient};
 use nirivana_model::Model;
 
 #[derive(Parser)]
@@ -40,6 +42,13 @@ enum Command {
         #[arg(short, long)]
         input: Option<PathBuf>,
     },
+    /// Capture loop: fold the event stream and write the snapshot at most once
+    /// per interval (default 300s, from config), only when the model changed.
+    Daemon {
+        /// Snapshot output path (defaults to ~/.local/share/nirivana/session.json).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Destructive and experimental commands for the restore test cycle.
     Test {
         #[command(subcommand)]
@@ -71,6 +80,12 @@ enum TestTarget {
     /// target workspace, sized as recorded, without stealing focus.
     Restore(RestoreArgs),
 }
+
+/// The snapshot write sink used by the daemon capture loop.
+type FlushFn<'a> = dyn FnMut(&mut Model) -> Result<(), Box<dyn std::error::Error>> + 'a;
+
+/// The daemon's event source: yields the next event, waiting at most `timeout`.
+type EventSourceFn<'a> = dyn FnMut(Duration) -> Result<PollEvent, Box<dyn std::error::Error>> + 'a;
 
 #[derive(Args)]
 struct RestoreArgs {
@@ -109,6 +124,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Infer => infer(),
         Command::Snapshot { output } => snapshot(output),
         Command::Restore { input } => restore(input),
+        Command::Daemon { output } => daemon(output),
         Command::Test { target } => test(target),
     }
 }
@@ -290,6 +306,105 @@ fn executable_exists(exe: &str) -> bool {
     nirivana_launch::executable_exists(exe)
 }
 
+/// Run the capture loop until the event stream ends.
+///
+/// Outputs are seeded once at connect and re-fetched on demand when a workspace
+/// references an output the model does not yet know. The loop folds every event
+/// into the model and, at most once per `config.snapshot_interval_secs`, writes
+/// a snapshot only when the model changed since the previous write (FR-003).
+fn daemon(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let config = nirivana_config::load(nirivana_config::default_path())?;
+    let interval = Duration::from_secs(config.snapshot_interval_secs);
+    let path = output.unwrap_or_else(nirivana_snapshot::default_path);
+
+    let mut events = SocketClient::connect()?;
+    events.subscribe()?;
+    let mut outputs = SocketClient::connect()?;
+    let initial_outputs = fetch_outputs(&mut outputs)?;
+
+    let writes = run_capture_loop(
+        initial_outputs,
+        interval,
+        &Instant::now,
+        &mut |timeout| events.poll_event(timeout).map_err(Into::into),
+        &mut |model| flush_snapshot(&mut outputs, model, &path),
+    )?;
+    println!("daemon: event stream ended after {writes} snapshot write(s)");
+    Ok(())
+}
+
+/// The daemon's core loop, parameterized over time, events, and the write sink
+/// so the write cadence is unit-testable against a scripted event source.
+///
+/// Events fold into the model; when one changed it, a dirty flag is set. Walks
+/// the loop with timeouts sized to the interval since the previous interval
+/// boundary, and at each boundary writes the snapshot iff the model is dirty,
+/// then clears the flag. This bounds writes to at most once per interval, and
+/// nothing at all while the session is static. The event source's `Eof` (niri
+/// exited or the socket closed) ends the loop.
+fn run_capture_loop(
+    initial_outputs: HashMap<String, Output>,
+    interval: Duration,
+    now: &dyn Fn() -> Instant,
+    next_event: &mut EventSourceFn<'_>,
+    flush: &mut FlushFn<'_>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut model = Model::new();
+    model.set_outputs(initial_outputs);
+    let mut dirty = false;
+    let mut last_flush = now();
+    let mut writes = 0;
+
+    loop {
+        let remaining = interval.saturating_sub(now().duration_since(last_flush));
+        match next_event(remaining)? {
+            PollEvent::Event(event) => {
+                if model.fold(event) {
+                    dirty = true;
+                }
+            }
+            PollEvent::TimedOut => {
+                if std::mem::take(&mut dirty) {
+                    flush(&mut model)?;
+                    writes += 1;
+                }
+                last_flush = now();
+            }
+            PollEvent::Eof => return Ok(writes),
+        }
+    }
+}
+
+/// Fetch the connected outputs (request-mode client; a subscribed connection
+/// can no longer issue requests).
+fn fetch_outputs(
+    client: &mut impl IpcClient,
+) -> Result<HashMap<String, Output>, Box<dyn std::error::Error>> {
+    match client.request(Request::Outputs)? {
+        Response::Outputs(outputs) => Ok(outputs),
+        other => Err(format!("unexpected response to Outputs: {other:?}").into()),
+    }
+}
+
+/// Serialize the model to a snapshot document and write it atomically.
+///
+/// Workspaces often reference outputs that were connected before the daemon
+/// started; re-fetch outputs on demand so the document is complete.
+fn flush_snapshot(
+    outputs: &mut impl IpcClient,
+    model: &mut Model,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !model.unknown_outputs().is_empty() {
+        model.set_outputs(fetch_outputs(outputs)?);
+    }
+    let resolver = nirivana_launch::ProcResolver::new();
+    let instances = nirivana_launch::infer_instances(model, &resolver);
+    let doc = nirivana_snapshot::from_model(model, &instances);
+    nirivana_snapshot::write_atomic(path, &doc)?;
+    Ok(())
+}
+
 /// Close every open window.
 fn close_windows() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = SocketClient::connect()?;
@@ -375,8 +490,203 @@ fn close_windows_with(client: &mut impl IpcClient) -> Result<usize, Box<dyn std:
 mod tests {
     use super::*;
     use nirivana_ipc::niri_ipc::Request;
-    use nirivana_testkit::fixtures::window;
+    use nirivana_testkit::fixtures::{
+        output, window, window_opened_or_changed, workspaces_changed,
+    };
     use nirivana_testkit::mock::MockIpc;
+
+    /// A scripted event source that returns each step in order and then `Eof`.
+    fn scripted(
+        steps: Vec<PollEvent>,
+    ) -> impl FnMut(Duration) -> Result<PollEvent, Box<dyn std::error::Error>> {
+        let mut iter = steps.into_iter();
+        move |_timeout| Ok(iter.next().unwrap_or(PollEvent::Eof))
+    }
+
+    #[test]
+    fn cadence_writes_nothing_while_static() {
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            &Instant::now,
+            &mut scripted(vec![
+                PollEvent::TimedOut,
+                PollEvent::TimedOut,
+                PollEvent::TimedOut,
+                PollEvent::Eof,
+            ]),
+            &mut |_model| {
+                panic!("no flush expected while the session is static");
+                #[allow(unreachable_code)]
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn cadence_flushes_once_per_interval_after_change() {
+        let mut written = 0;
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            &Instant::now,
+            &mut scripted(vec![
+                PollEvent::Event(window_opened_or_changed(window(
+                    1,
+                    "ghostty",
+                    Some(10),
+                    Some(1),
+                ))),
+                PollEvent::TimedOut,
+                PollEvent::TimedOut,
+                PollEvent::Event(window_opened_or_changed(window(
+                    2,
+                    "zed",
+                    Some(11),
+                    Some(1),
+                ))),
+                PollEvent::TimedOut,
+                PollEvent::Eof,
+            ]),
+            &mut |model: &mut Model| {
+                written += 1;
+                // Each flush sees every window folded so far.
+                assert_eq!(model.windows().len(), written);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // One write per interval despite the intervening idle boundary, and a
+        // burst inside one interval still yields at most one write.
+        assert_eq!(writes, 2);
+        assert_eq!(written, 2);
+    }
+
+    #[test]
+    fn cadence_burst_in_one_interval_writes_once() {
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            &Instant::now,
+            &mut scripted(vec![
+                PollEvent::Event(window_opened_or_changed(window(
+                    1,
+                    "ghostty",
+                    Some(10),
+                    Some(1),
+                ))),
+                PollEvent::Event(window_opened_or_changed(window(
+                    2,
+                    "zed",
+                    Some(11),
+                    Some(1),
+                ))),
+                PollEvent::TimedOut,
+                PollEvent::Eof,
+            ]),
+            &mut |_model| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn daemon_loop_serves_events_from_the_mock_and_ends_on_eof() {
+        let mut stream = MockIpc::new();
+        stream.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(1),
+        )));
+        // Draining the scripted events then reports TimedOut (silent stream),
+        // then the driver cap ends the loop with Eof.
+        stream.subscribe().unwrap();
+        stream.stays_open();
+        let polls = std::cell::Cell::new(0);
+
+        let mut next_event = move |timeout: Duration| {
+            polls.set(polls.get() + 1);
+            if polls.get() > 4 {
+                Ok(PollEvent::Eof)
+            } else {
+                stream.poll_event(timeout).map_err(Into::into)
+            }
+        };
+
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            &Instant::now,
+            &mut next_event,
+            &mut |_model| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(writes, 1, "one change, one write; idles do not re-write");
+    }
+
+    #[test]
+    fn flush_snapshot_refetches_unknown_outputs_and_writes_document() {
+        let mut outputs = MockIpc::new();
+        use std::collections::HashMap as Map;
+        outputs.reply(Response::Outputs(Map::from([(
+            "eDP-1".into(),
+            output("eDP-1"),
+        )])));
+
+        let mut model = Model::new();
+        model.fold(workspaces_changed(vec![
+            nirivana_ipc::niri_ipc::Workspace {
+                id: 7,
+                idx: 7,
+                name: Some("nirivana".into()),
+                output: Some("eDP-1".into()),
+                is_urgent: false,
+                is_active: false,
+                is_focused: false,
+                active_window_id: None,
+            },
+        ]));
+        model.fold(nirivana_ipc::niri_ipc::Event::WindowsChanged {
+            windows: vec![window(40, "ghostty", Some(4890), Some(7))],
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "nirivana-daemon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+
+        flush_snapshot(&mut outputs, &mut model, &path).unwrap();
+
+        let doc = nirivana_snapshot::load(&path).unwrap();
+        assert_eq!(doc.version, nirivana_snapshot::SCHEMA_VERSION);
+        assert!(doc.windows.contains_key(&40));
+        assert_eq!(doc.workspaces["eDP-1"][&7].window_ids, vec![40]);
+        assert_eq!(
+            doc.applications[0].app_id.as_deref(),
+            Some("ghostty"),
+            "inferred from the window's app_id"
+        );
+        // The unknown output was fetched and seeded into the model.
+        assert!(model.outputs().contains_key("eDP-1"));
+        assert!(outputs
+            .requests()
+            .iter()
+            .any(|r| matches!(r, Request::Outputs)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn close_windows_requests_windows_and_closes_each() {

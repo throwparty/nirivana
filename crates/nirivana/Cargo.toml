@@ -1,0 +1,10 @@
+[package]
+name = "nirivana"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nirivana-ipc = { path = "../nirivana-ipc" }
+clap = { workspace = true }
+serde_json = { workspace = true }

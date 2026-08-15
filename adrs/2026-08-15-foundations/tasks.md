@@ -2,7 +2,7 @@
 
 ## Tasks
 
-### T-001: Niri socket probe
+### [x] T-001: Niri socket probe
 
 Create the Rust crate and a minimal client that connects to $NIRI_SOCKET over UnixStream, sends a Request, and reads the JSON Reply. Define the local serde types for Request, Reply, Event, Window, Workspace, and Output (tolerating unknown fields and variants), and the IpcClient trait. Add a probe subcommand that prints windows, workspaces, and outputs as JSON.
 

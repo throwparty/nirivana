@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -24,6 +24,12 @@ enum Command {
     Check,
     /// Print the applications that would be inferred from the live session.
     Infer,
+    /// Capture the session to the versioned snapshot document.
+    Snapshot {
+        /// Output path (defaults to ~/.local/share/nirivana/session.json).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -54,6 +60,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Probe { target } => probe(target),
         Command::Check => check(),
         Command::Infer => infer(),
+        Command::Snapshot { output } => snapshot(output),
     }
 }
 
@@ -87,25 +94,16 @@ fn probe(target: ProbeTarget) -> Result<(), Box<dyn std::error::Error>> {
 /// Uses two connections: one stays in request mode for the fresh snapshot,
 /// the other subscribes and folds the up-front full state.
 fn check() -> Result<(), Box<dyn std::error::Error>> {
-    let mut fresh = SocketClient::connect()?;
-    let outputs = match fresh.request(Request::Outputs)? {
-        Response::Outputs(outputs) => outputs,
-        other => return Err(format!("unexpected response: {other:?}").into()),
-    };
-    let workspaces = match fresh.request(Request::Workspaces)? {
-        Response::Workspaces(workspaces) => workspaces,
-        other => return Err(format!("unexpected response: {other:?}").into()),
-    };
-    let windows = match fresh.request(Request::Windows)? {
-        Response::Windows(windows) => windows,
-        other => return Err(format!("unexpected response: {other:?}").into()),
-    };
-
-    let mut model = Model::new();
-    model.set_outputs(outputs);
+    let fresh_model = capture_model()?;
+    let workspaces = fresh_model.workspaces().clone();
+    let windows = fresh_model.windows().clone();
+    let outputs = fresh_model.outputs().clone();
 
     let mut stream = SocketClient::connect()?;
     stream.subscribe()?;
+
+    let mut model = Model::new();
+    model.set_outputs(outputs);
 
     let mut saw_workspaces = false;
     let mut saw_windows = false;
@@ -122,14 +120,11 @@ fn check() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let fresh_workspaces: HashMap<u64, _> = workspaces.into_iter().map(|w| (w.id, w)).collect();
-    let fresh_windows: HashMap<u64, _> = windows.into_iter().map(|w| (w.id, w)).collect();
-
     let mut failures = Vec::new();
-    if model.workspaces() != &fresh_workspaces {
+    if model.workspaces() != &workspaces {
         failures.push("workspaces");
     }
-    if json_value(&model.windows()) != json_value(&fresh_windows) {
+    if json_value(&model.windows()) != json_value(&windows) {
         failures.push("windows");
     }
 
@@ -159,5 +154,41 @@ fn infer() -> Result<(), Box<dyn std::error::Error>> {
     let resolver = nirivana_launch::ProcResolver::new();
     let instances = nirivana_launch::infer_instances(&model, &resolver);
     println!("{}", serde_json::to_string_pretty(&instances)?);
+    Ok(())
+}
+
+/// Fetch the full session into a model via a fresh request of outputs, workspaces, windows.
+fn capture_model() -> Result<Model, Box<dyn std::error::Error>> {
+    let mut client = SocketClient::connect()?;
+    let outputs = match client.request(Request::Outputs)? {
+        Response::Outputs(outputs) => outputs,
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+    let workspaces = match client.request(Request::Workspaces)? {
+        Response::Workspaces(workspaces) => workspaces,
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+    let windows = match client.request(Request::Windows)? {
+        Response::Windows(windows) => windows,
+        other => return Err(format!("unexpected response: {other:?}").into()),
+    };
+
+    let mut model = Model::new();
+    model.set_outputs(outputs);
+    model.fold(Event::WorkspacesChanged { workspaces });
+    model.fold(Event::WindowsChanged { windows });
+    Ok(model)
+}
+
+/// Capture the session to the versioned snapshot document.
+fn snapshot(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let model = capture_model()?;
+    let resolver = nirivana_launch::ProcResolver::new();
+    let instances = nirivana_launch::infer_instances(&model, &resolver);
+    let doc = nirivana_snapshot::from_model(&model, &instances);
+
+    let path = output.unwrap_or_else(nirivana_snapshot::default_path);
+    nirivana_snapshot::write_atomic(&path, &doc)?;
+    println!("snapshot written to {}", path.display());
     Ok(())
 }

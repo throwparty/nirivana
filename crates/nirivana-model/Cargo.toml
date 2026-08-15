@@ -1,0 +1,12 @@
+[package]
+name = "nirivana-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+niri-ipc = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+nirivana-testkit = { path = "../nirivana-testkit" }

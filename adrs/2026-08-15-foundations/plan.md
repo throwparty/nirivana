@@ -6,7 +6,7 @@ Build nirivana as a Rust workspace: a thin, tolerant IPC layer over niri's JSON 
 
 ## Architecture
 
-nirivana is a single binary with four subcommands plus daemon mode. The core is layered: the ipc component owns the $NIRI_SOCKET connection and defines tolerant serde types for the niri protocol (unknown fields and unknown event variants are ignored, per niri's own compatibility guidance). The model component is pure data: outputs, workspaces keyed by (output name, per-output workspace index), windows, and application instances (pid groups); fold(event) updates it and reports whether anything changed. The snapshot component serializes the model to a versioned JSON document with atomic writes. The launch component infers executable paths from /proc/<pid>/exe and applies per-app_id configuration overrides. The restore component plans and executes: spawn each application once, match appearing windows FIFO by app_id, ensure recorded workspaces exist, and place windows with focus: false.
+nirivana is a single binary with four subcommands plus daemon mode. The core is layered: the ipc component owns the $NIRI_SOCKET connection and defines tolerant serde types for the niri protocol (unknown fields and unknown event variants are ignored, per niri's own compatibility guidance). The model component is pure data: outputs, workspaces, windows, and application instances (pid groups); fold(event) updates it and reports whether anything changed. Workspaces are keyed internally by stable id (the only key events reference, per niri's own state helpers) and exposed grouped by output name and per-output workspace index for serialization. Because niri has no outputs event, outputs are seeded from a one-time Request::Outputs at connect and re-fetched on demand whenever the model references an output it does not yet know. The snapshot component serializes the model to a versioned JSON document with atomic writes. The launch component infers executable paths from /proc/<pid>/exe and applies per-app_id configuration overrides. The restore component plans and executes: spawn each application once, match appearing windows FIFO by app_id, ensure recorded workspaces exist, and place windows with focus: false.
 
 
 ```mermaid
@@ -69,7 +69,7 @@ Connects to $NIRI_SOCKET over UnixStream. Request, Reply, Event, Window, Workspa
 
 Pure in-memory session state
 
-Outputs; workspaces keyed by output name plus per-output workspace index; windows; application instances (sets of windows sharing a pid). fold(event) applies an event and returns whether the state changed (dirty flag). No IO; fully unit-testable (FR-001, FR-002, NFR-001).
+Outputs (seeded once at connect and re-fetched on demand, since niri has no outputs event); workspaces keyed internally by stable id, grouped for serialization by output name plus per-output workspace index; windows; application instances (sets of windows sharing a pid). fold(event) applies an event and returns whether the state changed (dirty flag). No IO; fully unit-testable (FR-001, FR-002, NFR-001).
 
 
 ### snapshot

@@ -65,7 +65,7 @@ Capture the full session state from the niri IPC interface: outputs, workspaces 
 
 ### FR-002: Event-driven model
 
-While running as a daemon, subscribe to the niri event stream and maintain an in-memory model of the session; never poll niri for state.
+While running as a daemon, subscribe to the niri event stream and maintain an in-memory model of the session; never poll niri for state. Outputs are the one exception: they have no event, so they are seeded once at connect and re-fetched only when the model references an unknown output.
 
 **Slug:** `event-driven-model`
 
@@ -115,7 +115,7 @@ If a launched application does not produce its recorded windows within a timeout
 
 ### NFR-001: Capture efficiency
 
-No disk write more often than the configured interval and no IPC polling; the model is only ever derived from the event stream.
+No disk write more often than the configured interval and no IPC polling; the model is only ever derived from the event stream, except that outputs are seeded from a one-time Request::Outputs at connect and re-fetched on demand when the model references an unknown output (niri has no outputs event).
 
 **Slug:** `capture-efficiency`
 

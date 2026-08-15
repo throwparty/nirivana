@@ -16,7 +16,7 @@ nonGoals[4]:
   - Capturing or restoring the argument vector of launched applications (only the executable path is inferred)
 requirements[9]{id,title,slug,description}:
   FR-001,Snapshot session state,snapshot-session-state,"Capture the full session state from the niri IPC interface: outputs, workspaces keyed by (output name, per-output workspace index), windows, and application instances."
-  FR-002,Event-driven model,event-driven-model,"While running as a daemon, subscribe to the niri event stream and maintain an in-memory model of the session; never poll niri for state."
+  FR-002,Event-driven model,event-driven-model,"While running as a daemon, subscribe to the niri event stream and maintain an in-memory model of the session; never poll niri for state. Outputs are the one exception: they have no event, so they are seeded once at connect and re-fetched only when the model references an unknown output."
   FR-003,Debounced atomic writes,debounced-snapshot-writes,"Write the snapshot document to disk at most once per configured interval (default 300s) and only when the model has changed; write atomically via temporary file and rename."
   FR-004,Launch command inference,launch-command-inference,"By default, derive the launch command for an application instance from the real executable path of the process that owns its windows, via /proc/<pid>/exe."
   FR-005,Per-app launch command overrides,launch-command-overrides,"The configuration maps app_id values to custom launch commands; overrides take precedence over inference and enable application-specific restore behaviour."
@@ -25,7 +25,7 @@ requirements[9]{id,title,slug,description}:
   FR-008,CLI subcommands,cli-subcommands,"Expose subcommands alongside daemon mode: snapshot (write current session state to disk), close-windows (close all open windows), and restore (recreate a snapshot's state in the current session)."
   FR-009,Restore failure tolerance,restore-failure-tolerance,"If a launched application does not produce its recorded windows within a timeout, continue restoring the remaining applications and report the failure."
 nonFunctional[5]{id,title,slug,description}:
-  NFR-001,Capture efficiency,capture-efficiency,"No disk write more often than the configured interval and no IPC polling; the model is only ever derived from the event stream."
+  NFR-001,Capture efficiency,capture-efficiency,"No disk write more often than the configured interval and no IPC polling; the model is only ever derived from the event stream, except that outputs are seeded from a one-time Request::Outputs at connect and re-fetched on demand when the model references an unknown output (niri has no outputs event)."
   NFR-002,Focus stability,focus-stability,"Restoring must never change the user's focused workspace or output; all placement happens with focus-preserving moves."
   NFR-003,Testability,testability,"Core logic (model folding, launch inference, matching, restore planning) runs against a mock IPC transport imitating the niri interface; integration runs against a real nested niri session as a winit window."
   NFR-004,Schema versioning,schema-versioning,"Snapshot documents carry a schema version; readers tolerate unknown fields and variants for forward compatibility, matching niri-ipc's own compatibility stance."

@@ -43,7 +43,7 @@ Build the testing foundation: a scripted IpcClient implementation that replays r
 
 ### T-004: Session model folding
 
-Implement the pure in-memory model (outputs; workspaces keyed by output name and per-output workspace index; windows; pid groups) and fold(event). Unit tests use the mock's scripted sequences; a dev cross-check asserts the folded model equals a fresh request of windows, workspaces, and outputs on the live session.
+Implement the pure in-memory model (outputs seeded at connect and on demand; workspaces keyed internally by stable id, exposed grouped by output name and per-output index; windows; pid groups) and fold(event). Unit tests use the mock's scripted sequences; a dev cross-check asserts the folded model equals a fresh request of windows, workspaces, and outputs on the live session.
 
 
 | Field | Value |

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 nirivana-ipc = { path = "../nirivana-ipc" }
+nirivana-launch = { path = "../nirivana-launch" }
+nirivana-config = { path = "../nirivana-config" }
 nirivana-snapshot = { path = "../nirivana-snapshot" }
 niri-ipc = { workspace = true }
 

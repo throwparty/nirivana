@@ -18,10 +18,12 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
+use nirivana_config::Config;
 use nirivana_ipc::niri_ipc::{
     Action, Event, Request, Response, SizeChange, Window, Workspace, WorkspaceReferenceArg,
 };
 use nirivana_ipc::{Error, IpcClient};
+use nirivana_launch::resolve_command;
 use nirivana_snapshot::SnapshotDocument;
 
 /// A workspace's recorded (output, index, name) position.
@@ -278,20 +280,29 @@ pub struct RestoreReport {
 }
 
 /// Run the full restore pipeline over a snapshot document (T-011), in order:
-/// reconstruct workspaces (T-010), then for each recorded application with a
-/// launch command, spawn it once and distribute its windows to their recorded
-/// workspaces using the [`spawn_and_distribute`] matcher.
+/// reconstruct workspaces (T-010), then for each recorded application, resolve
+/// its launch command — a per-app_id configuration override takes precedence
+/// over the recorded command (FR-005, AC-005) — skip it if the resolved
+/// executable no longer exists (EC-007), and otherwise spawn it once and
+/// distribute its windows to their recorded workspaces using the
+/// [`spawn_and_distribute`] matcher.
 ///
 /// Live workspaces are re-read up-front so reconstruction plans against the
 /// current session. Placement targets each window's recorded workspace by its
 /// stable id, which is valid in the same-session restore cycle (workspace ids
 /// survive `close-windows`); fresh-session recreation of workspace ids is
-/// covered by T-015. Applications without a recorded command or app_id are
-/// reported as skipped rather than aborting the run.
-pub fn restore(
+/// covered by T-015. Applications without a command or app_id are reported as
+/// skipped rather than aborting the run.
+///
+/// `exists` decides whether the resolved executable is still present; the
+/// binary passes [`nirivana_launch::executable_exists`], tests inject a
+/// deterministic predicate.
+pub fn restore<E: Fn(&str) -> bool>(
     actions: &mut impl IpcClient,
     events: &mut impl IpcClient,
     doc: &SnapshotDocument,
+    config: &Config,
+    exists: E,
 ) -> Result<RestoreReport, Error> {
     let recorded: Vec<RecordedWorkspace> = doc
         .workspaces
@@ -322,10 +333,14 @@ pub fn restore(
 
     let mut launches = Vec::new();
     for app in &doc.applications {
-        let Some(raw_command) = app.launch_command.as_ref() else {
+        let Some(raw_command) = resolve_command(
+            app.app_id.as_deref(),
+            app.launch_command.as_deref(),
+            &config.applications,
+        ) else {
             launches.push(LaunchReport {
                 app_id: app.app_id.clone(),
-                command: None,
+                command: app.launch_command.clone(),
                 outcome: LaunchOutcome::Skipped {
                     reason: "no launch command recorded".into(),
                 },
@@ -353,6 +368,18 @@ pub fn restore(
             });
             continue;
         };
+        if let Some(exe) = command.first() {
+            if !exists(exe) {
+                launches.push(LaunchReport {
+                    app_id: Some(app_id.clone()),
+                    command: Some(raw_command.clone()),
+                    outcome: LaunchOutcome::Skipped {
+                        reason: format!("launch command no longer exists: {exe}"),
+                    },
+                });
+                continue;
+            }
+        }
 
         let placements: Vec<Placement> = app
             .window_ids
@@ -415,6 +442,7 @@ fn window_proportion(doc: &SnapshotDocument, output: &str, window: &Window) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nirivana_config::Config;
     use nirivana_ipc::niri_ipc::Request;
     use nirivana_snapshot::{ApplicationRecord, WorkspaceRecord};
     use nirivana_testkit::fixtures::{
@@ -438,6 +466,10 @@ mod tests {
                 size: Some((0.5, 0.5)),
             })
             .collect()
+    }
+
+    fn always_exists(_exe: &str) -> bool {
+        true
     }
 
     #[test]
@@ -853,7 +885,14 @@ mod tests {
         mark_ghostty(&mut doc, 11, 1);
         mark_ghostty(&mut doc, 12, 1);
 
-        let report = restore(&mut actions, &mut events, &doc).unwrap();
+        let report = restore(
+            &mut actions,
+            &mut events,
+            &doc,
+            &Config::default(),
+            always_exists,
+        )
+        .unwrap();
 
         assert!(
             report.reconstructed_workspaces > 0,
@@ -930,7 +969,14 @@ mod tests {
             ],
         );
 
-        let report = restore(&mut actions, &mut events, &doc).unwrap();
+        let report = restore(
+            &mut actions,
+            &mut events,
+            &doc,
+            &Config::default(),
+            always_exists,
+        )
+        .unwrap();
 
         assert_eq!(report.launches.len(), 2);
         assert_eq!(
@@ -977,5 +1023,189 @@ mod tests {
         let (w, h) = placement.size.expect("a size is recorded");
         assert_eq!(w, 800.0 / 1920.0);
         assert_eq!(h, 600.0 / 1200.0);
+    }
+
+    fn config_with(entries: &[(&str, &str)]) -> Config {
+        Config {
+            applications: entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn restore_launches_configured_override_not_inferred_command() {
+        let mut actions = MockIpc::new();
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        let mut events = MockIpc::new();
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(1),
+        )));
+
+        let mut doc = doc_with(
+            vec![(
+                "eDP-1".into(),
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![40],
+                },
+            )],
+            vec![ApplicationRecord {
+                app_id: Some("ghostty".into()),
+                launch_command: Some("/old/path/ghostty".into()),
+                window_ids: vec![40],
+            }],
+        );
+        mark_ghostty(&mut doc, 40, 1);
+        let config = config_with(&[("ghostty", "ghostty --config /new/config.toml")]);
+
+        let report = restore(&mut actions, &mut events, &doc, &config, always_exists).unwrap();
+
+        assert!(matches!(
+            &report.launches[0].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                placed: 1,
+                total: 1
+            })
+        ));
+        assert_eq!(
+            report.launches[0].command.as_deref(),
+            Some("ghostty --config /new/config.toml"),
+            "the configured override is reported as the launched command"
+        );
+        // The Spawn argv carries the override, not the inferred path.
+        let spawn = actions
+            .requests()
+            .iter()
+            .find_map(|r| match r {
+                Request::Action(Action::Spawn { command }) => Some(command),
+                _ => None,
+            })
+            .expect("application spawned");
+        assert_eq!(spawn, &["ghostty", "--config", "/new/config.toml"]);
+    }
+
+    #[test]
+    fn restore_skips_application_whose_executable_is_gone() {
+        let mut actions = MockIpc::new();
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        let mut events = MockIpc::new();
+
+        let doc = doc_with(
+            vec![(
+                "eDP-1".into(),
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![],
+                },
+            )],
+            vec![
+                ApplicationRecord {
+                    app_id: Some("ghostty".into()),
+                    launch_command: Some("/nix/store/gone-1/bin/ghostty".into()),
+                    window_ids: vec![],
+                },
+                ApplicationRecord {
+                    app_id: Some("firefox".into()),
+                    launch_command: Some("/nix/store/present-1/bin/firefox".into()),
+                    window_ids: vec![],
+                },
+            ],
+        );
+
+        let report = restore(&mut actions, &mut events, &doc, &Config::default(), |exe| {
+            exe.contains("present")
+        })
+        .unwrap();
+
+        assert_eq!(report.launches.len(), 2);
+        assert_eq!(
+            report.launches[0].outcome,
+            LaunchOutcome::Skipped {
+                reason: "launch command no longer exists: /nix/store/gone-1/bin/ghostty".into()
+            }
+        );
+        assert!(matches!(
+            report.launches[1].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                placed: 0,
+                total: 0
+            })
+        ));
+        // Only the existing executable's application was spawned.
+        let spawns: Vec<_> = actions
+            .requests()
+            .iter()
+            .filter_map(|r| match r {
+                Request::Action(Action::Spawn { command }) => Some(command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spawns,
+            vec![&vec![String::from("/nix/store/present-1/bin/firefox")]]
+        );
+    }
+
+    #[test]
+    fn restore_applies_override_then_checks_existence() {
+        let mut actions = MockIpc::new();
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        let mut events = MockIpc::new();
+
+        let doc = doc_with(
+            vec![(
+                "eDP-1".into(),
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![],
+                },
+            )],
+            vec![ApplicationRecord {
+                app_id: Some("gateway".into()),
+                launch_command: Some("/nix/store/gone-1/bin/gateway".into()),
+                window_ids: vec![],
+            }],
+        );
+        // The override points at an existing executable, replacing the stale one.
+        let config = config_with(&[("gateway", "/nix/store/present-1/bin/gateway")]);
+
+        let report = restore(&mut actions, &mut events, &doc, &config, |exe| {
+            exe.contains("present")
+        })
+        .unwrap();
+
+        assert!(matches!(
+            report.launches[0].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                placed: 0,
+                total: 0
+            })
+        ));
     }
 }

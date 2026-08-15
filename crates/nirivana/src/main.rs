@@ -247,10 +247,13 @@ fn restore(input: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let path = input.unwrap_or_else(nirivana_snapshot::default_path);
     let doc = nirivana_snapshot::load(&path)?;
 
+    let config = nirivana_config::load(nirivana_config::default_path())?;
+
     let mut actions = SocketClient::connect()?;
     let mut events = SocketClient::connect()?;
 
-    let report = nirivana_restore::restore(&mut actions, &mut events, &doc)?;
+    let report =
+        nirivana_restore::restore(&mut actions, &mut events, &doc, &config, executable_exists)?;
     println!(
         "reconstructed {} workspace(s), handled {} application(s)",
         report.reconstructed_workspaces,
@@ -272,6 +275,11 @@ fn restore(input: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Whether a command's executable still exists (EC-007).
+fn executable_exists(exe: &str) -> bool {
+    nirivana_launch::executable_exists(exe)
 }
 
 /// Close every open window.

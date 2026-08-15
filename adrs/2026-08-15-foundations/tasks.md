@@ -145,7 +145,7 @@ Wire the full restore, in order: reconstruct workspaces (T-010), then resolve ea
 | Depends On | T-007,T-008,T-009,T-010 |
 | References | restore-without-focus-stealing,window-application-matching,cli-subcommands,idempotent-restore,extra-windows,stale-snapshot,unmatched-windows-left-alone |
 
-### T-012: Config overrides and stale commands
+### [x] T-012: Config overrides and stale commands
 
 Add the config file (TOML) with an [applications] map of app_id to launch command overrides, applied with precedence over inferred commands; skip applications whose resolved command no longer exists. Unit tests cover precedence and missing executables.
 

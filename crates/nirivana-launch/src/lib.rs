@@ -2,8 +2,11 @@
 //!
 //! Groups captured windows by pid into application instances and infers each
 //! instance's launch command from the real executable path via `/proc/<pid>/exe`
-//! (FR-004). Windows without a pid are excluded (EC-001).
+//! (FR-004). Windows without a pid are excluded (EC-001). Per-app_id overrides
+//! from the configuration take precedence over inference (FR-005, AC-005), and
+//! executable staleness is checked before restore spawns anything (EC-007).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use nirivana_model::Model;
@@ -57,6 +60,36 @@ impl ExecutableResolver for ProcResolver {
         let exe = self.root.join(pid.to_string()).join("exe");
         std::fs::read_link(exe).ok()
     }
+}
+
+/// Resolve the command to spawn for an application instance.
+///
+/// A per-app_id override from the configuration takes precedence (FR-005,
+/// AC-005); otherwise the inferred executable path is used. `None` when there
+/// is neither, so the application cannot be restarted.
+pub fn resolve_command(
+    app_id: Option<&str>,
+    inferred: Option<&str>,
+    overrides: &HashMap<String, String>,
+) -> Option<String> {
+    app_id
+        .and_then(|id| overrides.get(id).cloned())
+        .or_else(|| inferred.map(String::from))
+}
+
+/// Whether `exe` appears to still exist, resolving a bare name through `$PATH`.
+///
+/// Inferred paths under /nix/store or similar immutable stores may not exist
+/// after an upgrade; restore skips applications whose resolved executable is
+/// gone rather than spawning garbage (EC-007).
+pub fn executable_exists(exe: &str) -> bool {
+    let path = std::path::Path::new(exe);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()))
+        .unwrap_or(false)
 }
 
 /// Group the model's windows by pid into application instances.
@@ -178,5 +211,79 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn overrides(entries: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn override_takes_precedence_over_inferred_command() {
+        let overrides = overrides(&[("ghostty", "ghostty -n")]);
+
+        let command = resolve_command(Some("ghostty"), Some("/nix/store/x"), &overrides);
+
+        assert_eq!(command.as_deref(), Some("ghostty -n"));
+    }
+
+    #[test]
+    fn no_override_falls_back_to_inferred_command() {
+        let overrides = overrides(&[("firefox", "firefox --class office")]);
+
+        let command = resolve_command(Some("ghostty"), Some("/nix/store/x"), &overrides);
+
+        assert_eq!(command.as_deref(), Some("/nix/store/x"));
+    }
+
+    #[test]
+    fn override_without_inferred_command_still_resolves() {
+        let overrides = overrides(&[("zed", "zed -l")]);
+
+        let command = resolve_command(Some("zed"), None, &overrides);
+
+        assert_eq!(command.as_deref(), Some("zed -l"));
+    }
+
+    #[test]
+    fn no_command_no_override_yields_none() {
+        let overrides = overrides(&[]);
+
+        let command = resolve_command(Some("ghostty"), None, &overrides);
+
+        assert_eq!(command, None);
+    }
+
+    #[test]
+    fn missing_app_id_uses_inferred_command() {
+        let overrides = overrides(&[("ghostty", "ghostty -n")]);
+
+        let command = resolve_command(None, Some("/nix/store/x"), &overrides);
+
+        assert_eq!(command.as_deref(), Some("/nix/store/x"));
+    }
+
+    #[test]
+    fn executable_exists_checks_filesystem_without_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "nirivana-exists-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bin"), []).unwrap();
+        std::os::unix::fs::symlink(dir.join("bin"), dir.join("link")).unwrap();
+
+        assert!(executable_exists(dir.join("bin").to_str().unwrap()));
+        assert!(executable_exists(dir.join("link").to_str().unwrap()));
+        assert!(!executable_exists(dir.join("missing").to_str().unwrap()));
+        assert!(!executable_exists("definitely-not-a-real-command"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

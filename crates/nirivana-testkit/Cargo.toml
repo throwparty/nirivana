@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 nirivana-ipc = { path = "../nirivana-ipc" }
+serde_json = { workspace = true }
+serde = { workspace = true }

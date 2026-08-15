@@ -29,7 +29,7 @@ sequenceDiagram
         N-->>D: WindowOpenedOrChanged
         D->>D: match window to pending record (FIFO by app_id)
         D->>N: move-window-to-workspace (focus: false)
-        D->>N: set window size / floating state
+        D->>N: set window size (as proportion of working area) / floating state
     end
     end
 
@@ -89,7 +89,7 @@ The configuration maps app_id values to custom launch commands; overrides take p
 
 ### FR-006: Restore without focus stealing
 
-Restore launches each recorded application once, then as each window appears positions it on its recorded output and workspace (creating or renaming workspaces as needed) using moves that never change the focused workspace (focus: false).
+Restore launches each recorded application once, then as each window appears positions it on its recorded output and workspace (creating or renaming workspaces as needed) using moves that never change the focused workspace (focus: false). Window sizes are applied as proportions of the working area, not absolute pixels; sizes recorded by an earlier session remain meaningful after output resolution or scale changes.
 
 **Slug:** `restore-without-focus-stealing`
 
@@ -153,7 +153,7 @@ With a model change present, a snapshot is written no more than once per interva
 
 ### AC-002: Capture round-trip
 
-After snapshot, then close-windows, then restore, niri msg --json windows matches the snapshot's windows by output, workspace, application, and size.
+After snapshot, then close-windows, then restore, niri msg --json windows matches the snapshot's windows by output, workspace, application, and size (as a proportion of the working area).
 
 **Slug:** `capture-round-trip`
 

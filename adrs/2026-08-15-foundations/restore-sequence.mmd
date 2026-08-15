@@ -17,6 +17,6 @@ sequenceDiagram
         N-->>D: WindowOpenedOrChanged
         D->>D: match window to pending record (FIFO by app_id)
         D->>N: move-window-to-workspace (focus: false)
-        D->>N: set window size / floating state
+        D->>N: set window size (as proportion of working area) / floating state
     end
     end

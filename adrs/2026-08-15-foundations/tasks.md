@@ -67,7 +67,7 @@ Group captured windows by pid into application instances and infer each launch c
 | Depends On | T-004 |
 | References | launch-command-inference,unattributable-windows |
 
-### T-006: Snapshot document: capture milestone
+### [x] T-006: Snapshot document: capture milestone
 
 Serialize the model plus inferred applications into the versioned JSON document {version, outputs, workspaces, applications, windows}; atomic write via temp file plus rename; load round-trips; wire the snapshot subcommand. Unit tests cover serialization and atomic write behaviour.
 
@@ -80,27 +80,27 @@ Serialize the model plus inferred applications into the versioned JSON document 
 | Depends On | T-004,T-005 |
 | References | snapshot-session-state,debounced-snapshot-writes,schema-versioning |
 
-### T-007: close-windows subcommand
+### [x] T-007: close-windows subcommand
 
-Wire close-windows: request the open windows and issue Action::CloseWindow for each.
+Wire close-windows: request the open windows and issue Action::CloseWindow for each. Nested under the `test` subcommand and marked destructive in the CLI.
 
 
 | Field | Value |
 |-------|-------|
-| Success Criteria | nirivana close-windows empties the live session; niri msg windows reports no windows afterwards. |
+| Success Criteria | nirivana test close-windows empties the live session; niri msg windows reports no windows afterwards. |
 | Complexity | 🟢 Low |
 | Effort | 1h |
 | Depends On | T-001 |
 | References | cli-subcommands |
 
-### T-008: Single-application restore spike
+### [x] T-008: Single-application restore spike
 
-Smallest demonstrable restore: spawn one application via Action::Spawn, watch the event stream for its window, move it to a target existing workspace with focus: false, and apply the recorded size. Drive it from a hand-written fixture record rather than the full pipeline; unit test the decision logic against the mock.
+Smallest demonstrable restore: spawn one application via Action::Spawn, watch the event stream for its window, move it to a target existing workspace with focus: false, and apply the recorded size as a proportion of the working area. Drive it from a hand-written fixture record rather than the full pipeline; unit test the decision logic against the mock. Nested under the `test` subcommand as `nirivana test restore`.
 
 
 | Field | Value |
 |-------|-------|
-| Success Criteria | With a scratch fixture (e.g. a terminal), the spawned window lands on the target workspace sized as recorded, and the focused workspace never changes during the run; cargo test covers the placement decisions. |
+| Success Criteria | With a scratch fixture (e.g. a terminal), the spawned window lands on the target workspace sized proportionally as recorded (0..1 of the working area), and the focused workspace never changes during the run; cargo test covers the placement decisions. |
 | Complexity | 🟡 Medium |
 | Effort | 3-4h |
 | Depends On | T-002,T-003 |

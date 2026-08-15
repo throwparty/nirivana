@@ -258,27 +258,30 @@ fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut events = SocketClient::connect()?;
     events.subscribe()?;
 
-    let placement = nirivana_restore::Placement {
+    let launch = nirivana_restore::Launch {
         app_id: args.app_id,
         command,
-        workspace: WorkspaceReferenceArg::Index(args.workspace_index),
-        size: match (args.width_pct, args.height_pct) {
-            (Some(w), Some(h)) => Some((w / 100.0, h / 100.0)),
-            _ => None,
-        },
+        placements: vec![nirivana_restore::Placement {
+            workspace: WorkspaceReferenceArg::Index(args.workspace_index),
+            size: match (args.width_pct, args.height_pct) {
+                (Some(w), Some(h)) => Some((w / 100.0, h / 100.0)),
+                _ => None,
+            },
+        }],
     };
 
-    match nirivana_restore::spawn_and_place(&mut actions, &mut events, &placement)? {
-        nirivana_restore::PlaceOutcome::Placed { window_id } => {
+    match nirivana_restore::spawn_and_distribute(&mut actions, &mut events, &launch)? {
+        nirivana_restore::DistributeOutcome::Distributed { placed, .. } => {
             println!(
-                "placed window {window_id} on workspace {}",
+                "placed {placed} window(s) on workspace {}",
                 args.workspace_index
             );
             Ok(())
         }
-        nirivana_restore::PlaceOutcome::StreamEnded => {
-            Err("event stream ended before the window appeared".into())
-        }
+        nirivana_restore::DistributeOutcome::StreamEnded { placed, total } => Err(format!(
+            "event stream ended before all {total} placements were filled ({placed} placed)"
+        )
+        .into()),
     }
 }
 

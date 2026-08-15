@@ -200,6 +200,8 @@ name = "nirivana-testkit"
 version = "0.1.0"
 dependencies = [
  "nirivana-ipc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -30,6 +30,16 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Recreate a snapshot's session state in the current session.
+    ///
+    /// Reconstructs the recorded workspace layout, then spawns each recorded
+    /// application once and distributes its windows to their recorded
+    /// workspaces. Pre-existing and unmatched windows are left untouched.
+    Restore {
+        /// Snapshot input path (defaults to ~/.local/share/nirivana/session.json).
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+    },
     /// Destructive and experimental commands for the restore test cycle.
     Test {
         #[command(subcommand)]
@@ -98,6 +108,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Check => check(),
         Command::Infer => infer(),
         Command::Snapshot { output } => snapshot(output),
+        Command::Restore { input } => restore(input),
         Command::Test { target } => test(target),
     }
 }
@@ -228,6 +239,38 @@ fn snapshot(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let path = output.unwrap_or_else(nirivana_snapshot::default_path);
     nirivana_snapshot::write_atomic(&path, &doc)?;
     println!("snapshot written to {}", path.display());
+    Ok(())
+}
+
+/// Recreate a snapshot's session state in the current session.
+fn restore(input: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let path = input.unwrap_or_else(nirivana_snapshot::default_path);
+    let doc = nirivana_snapshot::load(&path)?;
+
+    let mut actions = SocketClient::connect()?;
+    let mut events = SocketClient::connect()?;
+
+    let report = nirivana_restore::restore(&mut actions, &mut events, &doc)?;
+    println!(
+        "reconstructed {} workspace(s), handled {} application(s)",
+        report.reconstructed_workspaces,
+        report.launches.len()
+    );
+
+    for launch in &report.launches {
+        let app = launch.app_id.as_deref().unwrap_or("(no app_id)");
+        match &launch.outcome {
+            nirivana_restore::LaunchOutcome::Distributed(
+                nirivana_restore::DistributeOutcome::Distributed { placed, total },
+            ) => println!("  {app}: placed {placed}/{total} window(s)"),
+            nirivana_restore::LaunchOutcome::Distributed(
+                nirivana_restore::DistributeOutcome::StreamEnded { placed, total },
+            ) => println!("  {app}: event stream ended after {placed}/{total} window(s)"),
+            nirivana_restore::LaunchOutcome::Skipped { reason } => {
+                println!("  {app}: skipped ({reason})")
+            }
+        }
+    }
     Ok(())
 }
 

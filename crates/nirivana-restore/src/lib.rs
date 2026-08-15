@@ -10,14 +10,19 @@
 //! [`reconstruct_workspaces`] reconciles the current session's workspaces to a
 //! recorded (output, index, name) layout before any application launches
 //! (T-010), renaming and repositioning workspaces that already exist.
+//!
+//! [`restore`] runs the full pipeline over a [`SnapshotDocument`]: reconstruct
+//! workspaces, then spawn each recorded application once and distribute its
+//! windows with the [`spawn_and_distribute`] matcher (T-011).
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use nirivana_ipc::niri_ipc::{
-    Action, Event, Request, Response, SizeChange, Workspace, WorkspaceReferenceArg,
+    Action, Event, Request, Response, SizeChange, Window, Workspace, WorkspaceReferenceArg,
 };
 use nirivana_ipc::{Error, IpcClient};
+use nirivana_snapshot::SnapshotDocument;
 
 /// A workspace's recorded (output, index, name) position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,11 +244,182 @@ fn plan_reconstruction(recorded: &[RecordedWorkspace], live: &[Workspace]) -> Ve
     requests
 }
 
+/// The outcome of restoring one recorded application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    /// The application's windows were all matched and placed (or the stream
+    /// ended early, as [`DistributeOutcome`] records).
+    Distributed(DistributeOutcome),
+    /// The application was not launched because a required field was absent.
+    Skipped {
+        /// Why the application was skipped.
+        reason: String,
+    },
+}
+
+/// The outcome of restoring one recorded application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchReport {
+    /// The recorded app_id, if any.
+    pub app_id: Option<String>,
+    /// The recorded launch command, if any.
+    pub command: Option<String>,
+    /// What happened for this application.
+    pub outcome: LaunchOutcome,
+}
+
+/// The overall outcome of a full restore run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// Number of workspace reconstruction actions issued.
+    pub reconstructed_workspaces: usize,
+    /// Per-application outcomes, in snapshot order.
+    pub launches: Vec<LaunchReport>,
+}
+
+/// Run the full restore pipeline over a snapshot document (T-011), in order:
+/// reconstruct workspaces (T-010), then for each recorded application with a
+/// launch command, spawn it once and distribute its windows to their recorded
+/// workspaces using the [`spawn_and_distribute`] matcher.
+///
+/// Live workspaces are re-read up-front so reconstruction plans against the
+/// current session. Placement targets each window's recorded workspace by its
+/// stable id, which is valid in the same-session restore cycle (workspace ids
+/// survive `close-windows`); fresh-session recreation of workspace ids is
+/// covered by T-015. Applications without a recorded command or app_id are
+/// reported as skipped rather than aborting the run.
+pub fn restore(
+    actions: &mut impl IpcClient,
+    events: &mut impl IpcClient,
+    doc: &SnapshotDocument,
+) -> Result<RestoreReport, Error> {
+    let recorded: Vec<RecordedWorkspace> = doc
+        .workspaces
+        .iter()
+        .flat_map(|(output, by_index)| {
+            by_index
+                .iter()
+                .map(move |(&index, record)| RecordedWorkspace {
+                    id: record.id,
+                    index,
+                    name: record.name.clone(),
+                    output: output.clone(),
+                })
+        })
+        .collect();
+
+    let live = match actions.request(Request::Workspaces)? {
+        Response::Workspaces(workspaces) => workspaces,
+        other => {
+            return Err(Error::Niri(format!(
+                "unexpected response to Workspaces: {other:?}"
+            )))
+        }
+    };
+    let reconstructed_workspaces = reconstruct_workspaces(actions, &recorded, &live)?;
+
+    events.subscribe()?;
+
+    let mut launches = Vec::new();
+    for app in &doc.applications {
+        let Some(raw_command) = app.launch_command.as_ref() else {
+            launches.push(LaunchReport {
+                app_id: app.app_id.clone(),
+                command: None,
+                outcome: LaunchOutcome::Skipped {
+                    reason: "no launch command recorded".into(),
+                },
+            });
+            continue;
+        };
+        let command: Vec<String> = raw_command.split_whitespace().map(String::from).collect();
+        if command.is_empty() {
+            launches.push(LaunchReport {
+                app_id: app.app_id.clone(),
+                command: Some(raw_command.clone()),
+                outcome: LaunchOutcome::Skipped {
+                    reason: "empty launch command".into(),
+                },
+            });
+            continue;
+        }
+        let Some(app_id) = app.app_id.as_ref() else {
+            launches.push(LaunchReport {
+                app_id: None,
+                command: Some(raw_command.clone()),
+                outcome: LaunchOutcome::Skipped {
+                    reason: "no app_id recorded".into(),
+                },
+            });
+            continue;
+        };
+
+        let placements: Vec<Placement> = app
+            .window_ids
+            .iter()
+            .filter_map(|window_id| placement_for(doc, *window_id))
+            .collect();
+
+        let outcome = spawn_and_distribute(
+            actions,
+            events,
+            &Launch {
+                app_id: app_id.clone(),
+                command,
+                placements,
+            },
+        )?;
+        launches.push(LaunchReport {
+            app_id: Some(app_id.clone()),
+            command: Some(raw_command.clone()),
+            outcome: LaunchOutcome::Distributed(outcome),
+        });
+    }
+
+    Ok(RestoreReport {
+        reconstructed_workspaces,
+        launches,
+    })
+}
+
+/// The placement for a recorded window: its workspace by stable id, sized as a
+/// proportion of the owning output's working area.
+fn placement_for(doc: &SnapshotDocument, window_id: u64) -> Option<Placement> {
+    let window = doc.windows.get(&window_id)?;
+    let workspace_id = window.workspace_id?;
+    let output = doc.workspaces.iter().find_map(|(out, by_index)| {
+        by_index
+            .values()
+            .find(|record| record.id == workspace_id)
+            .map(|_| out.as_str())
+    })?;
+    Some(Placement {
+        workspace: WorkspaceReferenceArg::Id(workspace_id),
+        size: window_proportion(doc, output, window),
+    })
+}
+
+/// The recorded window size as a fraction of the working area of its output.
+fn window_proportion(doc: &SnapshotDocument, output: &str, window: &Window) -> Option<(f64, f64)> {
+    let logical = doc.outputs.get(output)?.logical.as_ref()?;
+    let (w, h) = window.layout.window_size;
+    if w <= 0 || h <= 0 || logical.width == 0 || logical.height == 0 {
+        return None;
+    }
+    Some((
+        w as f64 / logical.width as f64,
+        h as f64 / logical.height as f64,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nirivana_ipc::niri_ipc::Request;
-    use nirivana_testkit::fixtures::{window, window_closed, window_opened_or_changed, workspace};
+    use nirivana_snapshot::{ApplicationRecord, WorkspaceRecord};
+    use nirivana_testkit::fixtures::{
+        output, window, window_closed, window_opened_or_changed, workspace,
+    };
     use nirivana_testkit::mock::MockIpc;
 
     fn launch(placements: Vec<Placement>) -> Launch {
@@ -594,5 +770,212 @@ mod tests {
                 "workspace targeted by id so the focused workspace is never implicit: {request:?}"
             );
         }
+    }
+
+    fn doc_with(
+        workspaces: Vec<(String, u8, WorkspaceRecord)>,
+        applications: Vec<ApplicationRecord>,
+    ) -> SnapshotDocument {
+        use std::collections::HashMap as Map;
+        let mut by_output: Map<String, Map<u8, WorkspaceRecord>> = Map::new();
+        for (output, index, record) in workspaces {
+            by_output.entry(output).or_default().insert(index, record);
+        }
+        SnapshotDocument {
+            version: 1,
+            outputs: Map::from([("eDP-1".into(), output("eDP-1"))]),
+            workspaces: by_output,
+            applications,
+            windows: Map::new(),
+        }
+    }
+
+    fn mark_ghostty(doc: &mut SnapshotDocument, window_id: u64, workspace_id: u64) {
+        doc.windows.insert(
+            window_id,
+            window(
+                window_id,
+                "ghostty",
+                Some(100 + window_id as i32),
+                Some(workspace_id),
+            ),
+        );
+    }
+
+    #[test]
+    fn restore_reconstructs_workspaces_before_spawn_and_places_windows() {
+        let mut actions = MockIpc::new();
+        actions.reply(Response::Workspaces(vec![
+            workspace(1, 1, Some("other"), "eDP-1"),
+            workspace(2, 0, Some("web"), "eDP-1"),
+        ]));
+        let mut events = MockIpc::new();
+        events.event(window_opened_or_changed(window(
+            11,
+            "ghostty",
+            Some(5),
+            Some(1),
+        )));
+        events.event(window_opened_or_changed(window(
+            12,
+            "ghostty",
+            Some(5),
+            Some(1),
+        )));
+
+        let mut doc = doc_with(
+            vec![
+                (
+                    "eDP-1".into(),
+                    0,
+                    WorkspaceRecord {
+                        id: 1,
+                        name: Some("meta".into()),
+                        window_ids: vec![11, 12],
+                    },
+                ),
+                (
+                    "eDP-1".into(),
+                    1,
+                    WorkspaceRecord {
+                        id: 2,
+                        name: Some("web".into()),
+                        window_ids: vec![],
+                    },
+                ),
+            ],
+            vec![ApplicationRecord {
+                app_id: Some("ghostty".into()),
+                launch_command: Some("/usr/bin/ghostty".into()),
+                window_ids: vec![11, 12],
+            }],
+        );
+        mark_ghostty(&mut doc, 11, 1);
+        mark_ghostty(&mut doc, 12, 1);
+
+        let report = restore(&mut actions, &mut events, &doc).unwrap();
+
+        assert!(
+            report.reconstructed_workspaces > 0,
+            "recorded layout differs from live, so reconstruction should act"
+        );
+        assert_eq!(report.launches.len(), 1);
+        assert!(matches!(
+            &report.launches[0].outcome,
+            LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                placed: 2,
+                total: 2
+            })
+        ));
+
+        // Reconstruction actions precede the Spawn in the request sequence.
+        let requests = actions.requests();
+        let spawn_at = requests
+            .iter()
+            .position(|r| matches!(r, Request::Action(Action::Spawn { .. })))
+            .expect("Spawn issued");
+        for request in &requests[..spawn_at] {
+            match request {
+                Request::Workspaces
+                | Request::Action(Action::MoveWorkspaceToMonitor { .. })
+                | Request::Action(Action::MoveWorkspaceToIndex { .. })
+                | Request::Action(Action::SetWorkspaceName { .. }) => {}
+                _ => panic!("non-reconstruction request before Spawn: {request:?}"),
+            }
+        }
+
+        // The first window goes to recorded workspace id 1, sized proportionally.
+        let placed: Vec<_> = requests[spawn_at..]
+            .iter()
+            .filter_map(|r| match r {
+                Request::Action(Action::MoveWindowToWorkspace { reference, .. }) => Some(reference),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(placed, vec![&WorkspaceReferenceArg::Id(1); 2]);
+    }
+
+    #[test]
+    fn restore_skips_applications_without_command_or_app_id() {
+        let mut actions = MockIpc::new();
+        actions.reply(Response::Workspaces(vec![workspace(
+            1,
+            0,
+            None::<String>,
+            "eDP-1",
+        )]));
+        let mut events = MockIpc::new();
+
+        let doc = doc_with(
+            vec![(
+                "eDP-1".into(),
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![],
+                },
+            )],
+            vec![
+                ApplicationRecord {
+                    app_id: Some("ghostty".into()),
+                    launch_command: None,
+                    window_ids: vec![],
+                },
+                ApplicationRecord {
+                    app_id: None,
+                    launch_command: Some("/usr/bin/ghostty".into()),
+                    window_ids: vec![],
+                },
+            ],
+        );
+
+        let report = restore(&mut actions, &mut events, &doc).unwrap();
+
+        assert_eq!(report.launches.len(), 2);
+        assert_eq!(
+            report.launches[0].outcome,
+            LaunchOutcome::Skipped {
+                reason: "no launch command recorded".into()
+            }
+        );
+        assert_eq!(
+            report.launches[1].outcome,
+            LaunchOutcome::Skipped {
+                reason: "no app_id recorded".into()
+            }
+        );
+        assert!(
+            actions
+                .requests()
+                .iter()
+                .all(|r| !matches!(r, Request::Action(Action::Spawn { .. }))),
+            "no application should be spawned"
+        );
+    }
+
+    #[test]
+    fn window_proportion_is_working_area_fraction() {
+        let mut doc = doc_with(Vec::new(), Vec::new());
+        mark_ghostty(&mut doc, 40, 1);
+        doc.workspaces.insert(
+            "eDP-1".into(),
+            HashMap::from([(
+                0,
+                WorkspaceRecord {
+                    id: 1,
+                    name: None,
+                    window_ids: vec![40],
+                },
+            )]),
+        );
+
+        let placement = placement_for(&doc, 40).expect("placement for recorded window");
+
+        assert!(matches!(placement.workspace, WorkspaceReferenceArg::Id(1)));
+        // 800x600 window on a 1920x1200 output (logical scale 1.0).
+        let (w, h) = placement.size.expect("a size is recorded");
+        assert_eq!(w, 800.0 / 1920.0);
+        assert_eq!(h, 600.0 / 1200.0);
     }
 }

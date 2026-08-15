@@ -180,6 +180,7 @@ version = "0.1.0"
 dependencies = [
  "niri-ipc",
  "nirivana-ipc",
+ "nirivana-snapshot",
  "nirivana-testkit",
 ]
 

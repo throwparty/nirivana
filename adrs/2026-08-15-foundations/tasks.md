@@ -132,7 +132,7 @@ Build workspace reconstruction so it runs before any application is launched: gi
 | Depends On | T-003,T-006 |
 | References | fresh-session-restore,focus-stability |
 
-### T-011: Restore pipeline: happy path
+### [x] T-011: Restore pipeline: happy path
 
 Wire the full restore, in order: reconstruct workspaces (T-010), then resolve each application's command, spawn each application once, match and place windows using the T-009 matcher, and report outcomes. Add the restore subcommand. Unit tests drive the pipeline against the mock; live validation reuses the snapshot from T-006 and the close-windows cycle from T-007.
 

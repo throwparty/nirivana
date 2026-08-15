@@ -28,6 +28,8 @@ enum ProbeTarget {
     Workspaces,
     /// Print connected outputs.
     Outputs,
+    /// Print the event stream as events arrive.
+    Events,
 }
 
 fn main() -> ExitCode {
@@ -53,6 +55,13 @@ fn probe(target: ProbeTarget) -> Result<(), Box<dyn std::error::Error>> {
         ProbeTarget::Windows => Request::Windows,
         ProbeTarget::Workspaces => Request::Workspaces,
         ProbeTarget::Outputs => Request::Outputs,
+        ProbeTarget::Events => {
+            client.subscribe()?;
+            while let Some(event) = client.next_event()? {
+                println!("{}", serde_json::to_string(&event)?);
+            }
+            return Ok(());
+        }
     };
     let response = client.request(request)?;
     let json = match response {

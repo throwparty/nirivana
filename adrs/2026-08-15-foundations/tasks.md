@@ -15,7 +15,7 @@ Create the Rust crate and a minimal client that connects to $NIRI_SOCKET over Un
 | Depends On |  |
 | References | snapshot-session-state,schema-versioning |
 
-### T-002: Event stream probe
+### [x] T-002: Event stream probe
 
 Extend the client with an event stream reader: request EventStream and print each event as it arrives. Verify the documented semantics up front: full current state first, then incremental updates; watch for the documented race cases (e.g. a window referencing a removed workspace).
 

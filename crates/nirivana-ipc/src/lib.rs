@@ -13,7 +13,7 @@ pub use socket::SocketClient;
 /// Re-export of the niri protocol types the rest of the workspace uses.
 pub use niri_ipc;
 
-use niri_ipc::{Request, Response};
+use niri_ipc::{Event, Request, Response};
 
 /// A client that can issue requests to a niri IPC endpoint.
 ///
@@ -21,4 +21,16 @@ use niri_ipc::{Request, Response};
 pub trait IpcClient {
     /// Send a request and return the corresponding response.
     fn request(&mut self, request: Request) -> Result<Response, Error>;
+
+    /// Request the event stream and enter event mode.
+    ///
+    /// After this succeeds the connection is dedicated to reading events; further
+    /// [`Self::request`] calls fail.
+    fn subscribe(&mut self) -> Result<(), Error>;
+
+    /// Read the next event from the stream, blocking.
+    ///
+    /// Returns `None` when the stream ends (e.g. niri exited or the socket closed).
+    /// Must be called only after [`Self::subscribe`] succeeded.
+    fn next_event(&mut self) -> Result<Option<Event>, Error>;
 }

@@ -112,6 +112,7 @@ pub fn spawn_and_distribute(
 
     let total = launch.placements.len();
     let mut placed = 0;
+    let mut seen = HashSet::new();
     let deadline = Instant::now() + timeout;
     while placed < total {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -119,9 +120,16 @@ pub fn spawn_and_distribute(
             return Ok(DistributeOutcome::TimedOut { placed, total });
         }
         match events.poll_event(remaining)? {
+            // niri re-emits WindowOpenedOrChanged for the same window whenever
+            // it changes (title, size, workspace...), including in response to
+            // our own place() actions. Only the first sighting of a window is
+            // a new placement; later sightings of the same id are skipped so
+            // they do not consume further placements.
             PollEvent::Event(Event::WindowOpenedOrChanged { window })
-                if window.app_id.as_deref() == Some(&launch.app_id) =>
+                if window.app_id.as_deref() == Some(&launch.app_id)
+                    && !seen.contains(&window.id) =>
             {
+                seen.insert(window.id);
                 place(actions, &window, &launch.placements[placed])?;
                 placed += 1;
             }
@@ -654,6 +662,76 @@ mod tests {
                 total: 2
             }
         );
+        let requests = actions.requests();
+        assert!(matches!(
+            &requests[1],
+            Request::Action(Action::MoveWindowToWorkspace {
+                window_id: Some(40),
+                reference: WorkspaceReferenceArg::Index(3),
+                ..
+            })
+        ));
+        assert!(matches!(
+            &requests[4],
+            Request::Action(Action::MoveWindowToWorkspace {
+                window_id: Some(41),
+                reference: WorkspaceReferenceArg::Index(5),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn refires_of_the_same_window_do_not_consume_placements() {
+        let mut actions = MockIpc::new();
+        let mut events = MockIpc::new();
+        events.subscribe().unwrap();
+        // niri re-emits WindowOpenedOrChanged for a window whenever it changes
+        // (our own move/size actions trigger this), interleaved with new
+        // windows appearing. Each distinct window must take exactly one
+        // placement, in first-sighting order.
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(1),
+        )));
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(2),
+        )));
+        events.event(window_opened_or_changed(window(
+            41,
+            "ghostty",
+            Some(10),
+            Some(2),
+        )));
+        events.event(window_opened_or_changed(window(
+            40,
+            "ghostty",
+            Some(10),
+            Some(3),
+        )));
+
+        let outcome = spawn_and_distribute(
+            &mut actions,
+            &mut events,
+            &launch(placements(&[3, 5])),
+            test_timeout(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            DistributeOutcome::Distributed {
+                placed: 2,
+                total: 2
+            }
+        );
+        // Window 40 (first sighting) got placement[0], window 41 got
+        // placement[1]; the re-fires of 40 took no placement.
         let requests = actions.requests();
         assert!(matches!(
             &requests[1],

@@ -1,0 +1,14 @@
+[package]
+name = "nirivana-fixture"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic winit window fixture for the T-015 integration harness"
+license = "MIT"
+
+# Standalone on purpose: the integration harness must not pull winit (or its
+# wayland dependencies) into the main workspace or the nix package build.
+[workspace]
+
+[dependencies]
+winit = "=0.31.0-beta.2"
+softbuffer = "=0.4.8"

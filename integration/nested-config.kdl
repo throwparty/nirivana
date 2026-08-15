@@ -1,0 +1,28 @@
+// Nested niri configuration used by the integration harness (T-015).
+//
+// This compositor renders as a winit window inside the host niri session, so
+// it must not enable session-only features: no --session flag, no spawn at
+// startup of user apps, and a layout with zero gaps so window sizes map
+// cleanly onto tile sizes for the snapshot round-trip assertion.
+//
+// focus-ring and border are disabled so a tiled window's `layout.window_size`
+// equals its tile size exactly; otherwise the ring/border shrink the reported
+// window geometry and the size-proportion assertion becomes non-deterministic.
+input {
+    keyboard {
+        xkb {
+            layout "us"
+        }
+    }
+}
+layout {
+    gaps 0
+
+    focus-ring {
+        off
+    }
+
+    border {
+        off
+    }
+}

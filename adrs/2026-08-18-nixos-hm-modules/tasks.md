@@ -2,7 +2,7 @@
 
 ## Tasks
 
-### T-001: Config path argument
+### [x] T-001: Config path argument
 
 Add a --config <path> argument to the daemon and restore subcommands in crates/nirivana/src/main.rs. Both currently load config via nirivana_config::load(nirivana_config::default_path()); the argument overrides the path. No other subcommand loads config.
 

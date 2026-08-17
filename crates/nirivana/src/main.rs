@@ -41,6 +41,9 @@ enum Command {
         /// Snapshot input path (defaults to ~/.local/share/nirivana/session.json).
         #[arg(short, long)]
         input: Option<PathBuf>,
+        /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Capture loop: fold the event stream and write the snapshot at most once
     /// per interval (default 300s, from config), only when the model changed.
@@ -48,6 +51,9 @@ enum Command {
         /// Snapshot output path (defaults to ~/.local/share/nirivana/session.json).
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Destructive and experimental commands for the restore test cycle.
     Test {
@@ -123,8 +129,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Check => check(),
         Command::Infer => infer(),
         Command::Snapshot { output } => snapshot(output),
-        Command::Restore { input } => restore(input),
-        Command::Daemon { output } => daemon(output),
+        Command::Restore { input, config } => restore(input, config),
+        Command::Daemon { output, config } => daemon(output, config),
         Command::Test { target } => test(target),
     }
 }
@@ -259,11 +265,15 @@ fn snapshot(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Recreate a snapshot's session state in the current session.
-fn restore(input: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+fn restore(
+    input: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let path = input.unwrap_or_else(nirivana_snapshot::default_path);
     let doc = nirivana_snapshot::load(&path)?;
 
-    let config = nirivana_config::load(nirivana_config::default_path())?;
+    let config =
+        nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
 
     let mut actions = SocketClient::connect()?;
     let mut events = SocketClient::connect()?;
@@ -312,8 +322,12 @@ fn executable_exists(exe: &str) -> bool {
 /// references an output the model does not yet know. The loop folds every event
 /// into the model and, at most once per `config.snapshot_interval_secs`, writes
 /// a snapshot only when the model changed since the previous write (FR-003).
-fn daemon(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
-    let config = nirivana_config::load(nirivana_config::default_path())?;
+fn daemon(
+    output: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config =
+        nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
     let interval = Duration::from_secs(config.snapshot_interval_secs);
     let path = output.unwrap_or_else(nirivana_snapshot::default_path);
 

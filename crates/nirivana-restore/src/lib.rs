@@ -161,13 +161,15 @@ fn place(
     }))?;
 
     if let Some((width, height)) = placement.size {
+        // niri's SetProportion takes a percentage (50.0 = 50%), while the
+        // placement stores a fraction of the working area; convert.
         actions.request(Request::Action(Action::SetWindowWidth {
             id: Some(window.id),
-            change: SizeChange::SetProportion(width),
+            change: SizeChange::SetProportion(width * 100.0),
         }))?;
         actions.request(Request::Action(Action::SetWindowHeight {
             id: Some(window.id),
-            change: SizeChange::SetProportion(height),
+            change: SizeChange::SetProportion(height * 100.0),
         }))?;
     }
 
@@ -732,14 +734,14 @@ mod tests {
             &requests[2],
             Request::Action(Action::SetWindowWidth {
                 id: Some(40),
-                change: SizeChange::SetProportion(0.5),
+                change: SizeChange::SetProportion(50.0),
             })
         ));
         assert!(matches!(
             &requests[3],
             Request::Action(Action::SetWindowHeight {
                 id: Some(40),
-                change: SizeChange::SetProportion(0.5),
+                change: SizeChange::SetProportion(50.0),
             })
         ));
     }

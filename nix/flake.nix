@@ -88,7 +88,7 @@
             rustc = rustToolchain;
           }).buildRustPackage
             rec {
-              pname = "compass";
+              pname = "nirivana";
               version = "0.1.0";
 
               src = ../.;
@@ -97,12 +97,12 @@
                 pkgs.makeWrapper
                 pkgs.pkg-config
               ];
-              cargoHash = "sha256-HUoZM08pkQrIJkIbbPtGbqDceWnwcob20n90NZ49nj4=";
+              cargoHash = "sha256-bek04AtoYFHvu3dGbVjf46l6qt4G6HG5dGlaxwBsJxE=";
 
               meta = {
-                description = "Let your computer remember which applications to open different URLs in";
+                description = "Session save and restore for Niri";
                 license = pkgs.lib.licenses.mit;
-                mainProgram = "compass";
+                mainProgram = "nirivana";
               };
             };
 

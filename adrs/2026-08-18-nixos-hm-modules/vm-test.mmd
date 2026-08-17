@@ -1,0 +1,14 @@
+sequenceDiagram
+    participant TS as test script (VM)
+    participant HN as host niri (virtio-vga-gl)
+    participant DV as nirivana daemon (module unit)
+    participant NN as nested niri (winit window)
+    participant FX as fixture app
+    TS->>HN: start compositor on virtual display
+    HN->>DV: activate graphical-session.target
+    TS->>DV: assert active, snapshot written (AC-001/002)
+    TS->>NN: run harness (winit window inside HN)
+    NN->>FX: seed 3 windows
+    TS->>NN: snapshot, close-windows, restore (harness)
+    NN->>FX: respawn and place windows
+    TS->>NN: assert round trip via niri msg --json (AC-005)

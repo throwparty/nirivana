@@ -1,0 +1,41 @@
+title: NixOS and Home Manager modules
+status: draft
+created: 2026-08-18
+author: Luke Carrier
+context: "Nirivana is a Rust daemon that runs alongside the Niri window manager and provides session management (snapshot, close-windows, restore); the foundations ADR (2026-08-15) specified and largely implemented its capture/restore core. This ADR packages nirivana for NixOS users: two thin modules, one for NixOS and one for Home Manager, that configure the same thing — a systemd user service unit that starts the daemon. The NixOS module does so from the system context, the Home Manager module from the user context; you use one or the other.\n\nKey decisions were reached through the align process. The modules live in this repo's flake (nixosModules.default and homeManagerModules.default). The modules expose a full config surface and generate the daemon's config.toml. The daemon and restore subcommands gain a --config path argument, because they currently read only $XDG_CONFIG_HOME/nirivana/config.toml; the NixOS module can then deliver store-immutable config to the service. NIRI_SOCKET is inherited from the session environment niri imports into the systemd user manager at startup, so the unit needs no hardcoded socket path. Restore-on-startup is a separate one-shot unit defaulting to on. The VM test reuses the T-015 nested-niri integration harness, adapted to Nix-built binaries, and runs locally with CI deferred.\n\nOut of scope: fixing the repo's stale flake, which is a verbatim copy of the compass flake and builds pname compass rather than nirivana. The user fixes this before implementation."
+problem: Nirivana has no first-class NixOS or Home Manager packaging: the repo's flake is a stale copy that builds a different project (compass), and running the daemon today requires hand-writing a systemd user service unit and a config file.
+goals[4]:
+  - "Two thin modules, NixOS and Home Manager, that expose the same options and configure the same thing: a systemd user service unit that starts the daemon"
+  - "Full config surface: the modules generate the daemon's config.toml, with the NixOS module delivering it via a daemon config-path override"
+  - Restore-on-startup via a separate one-shot unit, defaulting to on and tolerating a missing snapshot
+  - A NixOS VM test reusing the T-015 nested-niri harness, run locally, that exercises the full snapshot, close-windows, restore cycle against the packaged modules
+nonGoals[4]:
+  - Fixing the stale flake, which currently builds compass rather than nirivana (done by the user before implementation)
+  - CI automation for the VM test
+  - Managing niri configuration, key bindings, or startup spawns from the modules
+  - Publishing the modules to the throwparty/nix repository
+requirements[8]{id,title,slug,description}:
+  FR-001,NixOS module,nixos-module,"The flake exports nixosModules.default: an enable option that, when set, defines a systemd user service unit starting the nirivana daemon from the system context."
+  FR-002,Home Manager module,home-manager-module,"The flake exports homeManagerModules.default: the same option surface as the NixOS module, defining the service unit from the user context."
+  FR-003,Shared option surface,shared-option-surface,"Both modules expose the same options: enable, package, snapshotIntervalSecs, restoreTimeoutSecs, an applications map of app_id to launch command overrides, and restoreOnStartup. The option definitions are shared between the modules so they cannot drift."
+  FR-004,Config generation,config-generation,"The modules render the daemon configuration (snapshot interval, restore timeout, app overrides) to TOML and deliver it as the config file the service unit passes to the daemon."
+  FR-005,Config path override,config-path-override,"The daemon and restore subcommands accept a --config <path> argument that overrides the default config path ($XDG_CONFIG_HOME/nirivana/config.toml). The NixOS module writes the generated config to the store and passes --config in both service units; the Home Manager module writes the generated config to the user's XDG config home."
+  FR-006,Session-bound service unit,session-bound-service-unit,"The service unit binds to the graphical session: PartOf=graphical-session.target, After=graphical-session.target, WantedBy=graphical-session.target, with Restart=on-failure. NIRI_SOCKET is inherited from the session environment niri imports into the systemd user manager."
+  FR-007,Restore-on-startup hook,restore-on-startup-hook,"A separate one-shot unit (nirivana-restore.service, Type=oneshot, After= the daemon unit, WantedBy=graphical-session.target) runs nirivana restore at session start, gated by the restoreOnStartup option (default on). It tolerates a missing snapshot (first boot) by exiting cleanly."
+  FR-008,NixOS VM test,vm-test,"A NixOS VM test reuses the T-015 integration harness: host niri runs as the VM's session compositor on the virtual display, nested niri as a winit window inside it, driving the full snapshot, close-windows, restore cycle against the module-managed service. The harness uses Nix-built binaries rather than cargo-built ones. Exposed as a flake check, run locally."
+nonFunctional[4]{id,title,slug,description}:
+  NFR-001,Single source of truth,single-source-of-truth,"The NixOS and Home Manager modules share one option definition; a change to the option surface in one must appear in the other."
+  NFR-002,Purity,purity,"Module activation writes only through Nix: the NixOS module delivers config from the store and the Home Manager module through home-manager's file management; there are no activation-time writes into the user's home from the system context."
+  NFR-003,Idempotent activation,idempotent-activation,"Reapplying or rebuilding the module configuration leaves the service unit and config file unchanged in effect."
+  NFR-004,Testability,testability,"The VM test asserts the full cycle via niri msg --json using the same normalized window matching as the T-015 harness, and runs with a single local nix command."
+acceptance[5]{id,title,slug,description}:
+  AC-001,NixOS module runs the daemon,nixos-module-runs-daemon,"With the NixOS module enabled, the VM's systemd user service starts the daemon, which connects to niri and writes a snapshot."
+  AC-002,Config surface honoured,config-surface-honoured,"Setting snapshotIntervalSecs and applications in the module yields a service whose daemon uses those values, verified via the generated config and daemon behaviour."
+  AC-003,Home Manager module runs the daemon,hm-module-runs-daemon,"A Home Manager configuration with the module enabled starts the daemon from the user context."
+  AC-004,Restore-on-startup,restore-on-startup-ac,"With restoreOnStartup enabled and a prior snapshot present, session start runs restore; with no snapshot, it exits cleanly without error."
+  AC-005,Full cycle in VM,full-cycle-in-vm,"The VM test's snapshot, close-windows, restore cycle passes: restored windows match the snapshot by output, workspace, application, and size, and the focused workspace never changes during restore."
+edgeCases[4]{id,title,slug,description}:
+  EC-001,Missing snapshot at first boot,missing-snapshot-first-boot,"The restore one-shot unit exits cleanly when no snapshot exists yet, so a fresh install never fails the session."
+  EC-002,Both modules enabled,both-modules-enabled,"Enabling both modules simultaneously defines the service unit twice; the modules are documented as mutually exclusive, and systemd surfaces the duplicate unit as a configuration error."
+  EC-003,Session environment not imported,session-environment-not-imported,"If niri's systemd integration is not in use, NIRI_SOCKET may be unset in the service environment; the daemon fails fast with its existing error; the module documentation states the requirement."
+  EC-004,VM display backend unavailable,vm-display-unavailable,"The VM test requires a working virtual display for host niri; if the backend cannot start, the test fails with a clear diagnostic rather than a hang."

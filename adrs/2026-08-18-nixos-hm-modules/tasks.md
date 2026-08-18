@@ -15,7 +15,7 @@ Add a --config <path> argument to the daemon and restore subcommands in crates/n
 | Depends On |  |
 | References | config-path-override |
 
-### T-002: Shared module options
+### [x] T-002: Shared module options
 
 Create nix/modules/nirivana.nix with the shared option surface: options.services.nirivana.{enable, package, snapshotIntervalSecs (default 300), restoreTimeoutSecs (default 30), applications (attrsOf str), restoreOnStartup (default true)}. Render the daemon config to TOML via pkgs.formats.toml, matching the daemon's config schema (snapshot_interval_secs, restore_timeout_secs, [applications]).
 

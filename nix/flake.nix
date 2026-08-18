@@ -108,6 +108,13 @@
 
         checks.default = self.packages.${system}.default;
 
+        checks.vm-test = import ./vm-test.nix {
+          inherit pkgs;
+          nirivana = self.packages.${system}.default;
+          fixture = self.packages.${system}.fixture;
+          nixosModule = self.nixosModules.default;
+        };
+
         packages.fixture = import ./fixture.nix { inherit pkgs rustToolchain; };
       }
     )

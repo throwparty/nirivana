@@ -24,6 +24,22 @@ rustPlatform.buildRustPackage {
     pkgs.libxkbcommon
   ];
 
+  # winit dlopens libwayland-client and libxkbcommon at runtime (they are not
+  # linked at build time), so they must be on the RUNPATH or every connection
+  # fails with NoWaylandLib/XKBNotFound. niri spawns children with the
+  # compositor's environment, so a caller-side LD_LIBRARY_PATH does not reach
+  # a host-spawned fixture.
+  postFixup = ''
+    ${pkgs.patchelf}/bin/patchelf --add-rpath \
+      ${
+        pkgs.lib.makeLibraryPath [
+          pkgs.wayland
+          pkgs.libxkbcommon
+        ]
+      } \
+      $out/bin/nirivana-fixture
+  '';
+
   cargoHash = "sha256-lx6tYEyYZx/cwUQByevBwubJl9pw4XQRnFsLSVkdgHo=";
 
   meta = {

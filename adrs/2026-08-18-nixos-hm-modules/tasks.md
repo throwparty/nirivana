@@ -80,9 +80,9 @@ Add a Nix derivation building integration/fixture with the flake's rust toolchai
 | Depends On |  |
 | References | vm-test |
 
-### T-007: VM test machine node
+### [x] T-007: VM test machine node
 
-Add nix/vm-test.nix: a runNixOSTest machine node importing the NixOS module with snapshotIntervalSecs = 1, an applications override routing the fixture app_id to the Nix-built fixture binary, and restoreOnStartup = false. Enable virtio-vga-gl and hardware.graphics; install niri, jq, iproute2, binutils, and the fixture. The test script starts host niri on the virtual display, waits for its Wayland socket, asserts the module's daemon unit is active and writes a snapshot, then runs the adapted harness (NIRIVANA_BIN and FIXTURE_BIN set, nested config bundled) and asserts the full snapshot, close-windows, restore cycle passes. Wire it as checks.${system}.vm-test in the flake.
+Add nix/vm-test.nix: a runNixOSTest machine node importing the NixOS module with snapshotIntervalSecs = 1, an applications override routing the fixture app_id to the Nix-built fixture binary, and restoreOnStartup = false. Enable a virtio-gpu (DRM) and hardware.graphics; install niri, jq, iproute2, binutils, and the fixture. The test script starts host niri on the virtual display, waits for its Wayland socket, asserts the module's daemon unit is active and writes a snapshot, then runs the adapted harness (NIRIVANA_BIN and FIXTURE_BIN set, nested config bundled) and asserts the full snapshot, close-windows, restore cycle passes. Wire it as checks.${system}.vm-test in the flake.
 
 
 | Field | Value |

@@ -26,6 +26,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="$SCRIPT_DIR/nested-config.kdl"
 FIXTURE_MANIFEST="$SCRIPT_DIR/fixture/Cargo.toml"
+# Whether the caller supplied prebuilt binaries (VM test, CI). The defaults
+# below don't count as "provided": a local run with no env vars must still
+# build with cargo, exactly as before.
+FIXTURE_BIN_PROVIDED="${FIXTURE_BIN+x}"
+NIRIVANA_BIN_PROVIDED="${NIRIVANA_BIN+x}"
 FIXTURE_BIN="${FIXTURE_BIN:-$SCRIPT_DIR/fixture/target/debug/nirivana-fixture}"
 NIRIVANA_BIN="${NIRIVANA_BIN:-$ROOT_DIR/target/debug/nirivana}"
 NIRI_BIN="${NIRI_BIN:-$(command -v niri)}"
@@ -102,13 +107,22 @@ trap cleanup EXIT
 # --- Build the fixture and nirivana ------------------------------------------
 
 echo "harness: building fixture"
-cargo build --manifest-path "$FIXTURE_MANIFEST" >/dev/null
+if [[ -n "$FIXTURE_BIN_PROVIDED" && -x "$FIXTURE_BIN" ]]; then
+    echo "harness: using prebuilt fixture binary at $FIXTURE_BIN (skipping cargo build)"
+else
+    cargo build --manifest-path "$FIXTURE_MANIFEST" >/dev/null
+fi
 
 if [[ ! -x "$FIXTURE_BIN" ]]; then
     fail "fixture binary not found at $FIXTURE_BIN"
 fi
-if [[ ! -x "$NIRIVANA_BIN" ]]; then
+if [[ -n "$NIRIVANA_BIN_PROVIDED" && -x "$NIRIVANA_BIN" ]]; then
+    echo "harness: using prebuilt nirivana binary at $NIRIVANA_BIN (skipping cargo build)"
+else
     cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p nirivana >/dev/null
+fi
+if [[ ! -x "$NIRIVANA_BIN" ]]; then
+    fail "nirivana binary not found at $NIRIVANA_BIN"
 fi
 
 # Restore config: route the fixture's app_id to a command that opens exactly

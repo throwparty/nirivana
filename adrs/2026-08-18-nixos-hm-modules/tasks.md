@@ -54,7 +54,7 @@ In nix/flake.nix, export nixosModules.default and homeManagerModules.default: ea
 | Depends On | T-003 |
 | References | nixos-module,home-manager-module |
 
-### T-005: Harness build-skip
+### [x] T-005: Harness build-skip
 
 Adapt integration/harness.sh to skip the fixture and nirivana cargo builds when FIXTURE_BIN and NIRIVANA_BIN are set and executable, so the VM test can pass Nix-built binaries without a cargo toolchain. The existing local workflow (no env vars) must keep building with cargo.
 

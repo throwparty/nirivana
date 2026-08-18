@@ -110,6 +110,66 @@
       }
     )
     // {
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.nirivana;
+        in
+        {
+          imports = [ ./modules/nirivana.nix ];
+
+          # nixos delivery: package system-wide, store-immutable config passed
+          # explicitly in both units.
+          config = lib.mkIf cfg.enable {
+            services.nirivana.package = lib.mkDefault self.packages.${pkgs.system}.default;
+            environment.systemPackages = [ cfg.package ];
+            systemd.user.services = lib.mkMerge [
+              cfg.units
+              {
+                nirivana.serviceConfig.ExecStart = lib.mkForce "${cfg.package}/bin/nirivana daemon --config ${cfg.configFile}";
+              }
+              (lib.mkIf cfg.restoreOnStartup {
+                nirivana-restore.serviceConfig.ExecStart = lib.mkForce "${cfg.package}/bin/nirivana restore --config ${cfg.configFile}";
+              })
+            ];
+          };
+        };
+
+      homeManagerModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.nirivana;
+          # Translate NixOS-canonical units into Home Manager's capitalized
+          # section shape.
+          toSections = _: u: {
+            Unit = u.unitConfig;
+            Service = u.serviceConfig;
+            Install.WantedBy = u.wantedBy or [ ];
+          };
+        in
+        {
+          imports = [ ./modules/nirivana.nix ];
+
+          # home delivery: package in the user profile, config at the default
+          # path so no flag is needed.
+          config = lib.mkIf cfg.enable {
+            services.nirivana.package = lib.mkDefault self.packages.${pkgs.system}.default;
+            home.packages = [ cfg.package ];
+            xdg.configFile."nirivana/config.toml".source = cfg.configFile;
+            systemd.user.services = lib.mapAttrs toSections cfg.units;
+          };
+        };
+
       overlays.default = final: prev: {
         compass = self.packages.${final.system}.default;
       };

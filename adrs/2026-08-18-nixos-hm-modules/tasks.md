@@ -41,7 +41,7 @@ In nix/modules/nirivana.nix, emit the systemd user units once, in NixOS-canonica
 | Depends On | T-002 |
 | References | nixos-module,home-manager-module,session-bound-service-unit,restore-on-startup-hook,purity,idempotent-activation,missing-snapshot-first-boot,both-modules-enabled,session-environment-not-imported |
 
-### T-004: Flake wrappers
+### [x] T-004: Flake wrappers
 
 In nix/flake.nix, export nixosModules.default and homeManagerModules.default: each imports the shared module, defaults services.nirivana.package to self.packages.${pkgs.system}.default, and maps the shared units into its delivery context — nixos maps systemd.user.services directly, installs the package via environment.systemPackages, and passes --config <store path> in ExecStart; home translates the units to the capitalized [Unit]/[Service]/[Install] sections, installs via home.packages, and writes the config to xdg.configFile at the default path.
 

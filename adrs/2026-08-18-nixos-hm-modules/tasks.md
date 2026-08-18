@@ -67,7 +67,7 @@ Adapt integration/harness.sh to skip the fixture and nirivana cargo builds when 
 | Depends On |  |
 | References | vm-test |
 
-### T-006: Fixture package
+### [x] T-006: Fixture package
 
 Add a Nix derivation building integration/fixture with the flake's rust toolchain (buildRustPackage over the fixture crate, using its Cargo.lock).
 

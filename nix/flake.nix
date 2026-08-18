@@ -107,6 +107,8 @@
             };
 
         checks.default = self.packages.${system}.default;
+
+        packages.fixture = import ./fixture.nix { inherit pkgs rustToolchain; };
       }
     )
     // {

@@ -8,6 +8,10 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    home-manager = {
+      url = "github:nix-community/home-manager/release-25.11";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     throwparty = {
       url = "git+ssh://git@github.com/throwparty/nix";
       inputs.flake-utils.follows = "flake-utils";
@@ -21,6 +25,7 @@
       nixpkgs,
       rust-overlay,
       throwparty,
+      home-manager,
       self,
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -113,6 +118,8 @@
           nirivana = self.packages.${system}.default;
           fixture = self.packages.${system}.fixture;
           nixosModule = self.nixosModules.default;
+          homeManagerModule = self.homeManagerModules.default;
+          homeManagerNixosModule = home-manager.nixosModules.home-manager;
         };
 
         packages.fixture = import ./fixture.nix { inherit pkgs rustToolchain; };

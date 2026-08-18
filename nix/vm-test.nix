@@ -5,6 +5,8 @@
 #             module's values, full harness cycle (AC-001, AC-002, AC-005)
 #   restore - restoreOnStartup = true: restore unit skipped without a snapshot,
 #             runs with one (AC-004, EC-001)
+#   hm       - Home Manager delivery: daemon starts from the user context and
+#             writes a snapshot (AC-003)
 #
 # Each node boots host niri on the virtual display (virtio-gpu via
 # hardware.graphics.enable) from alice's autologin tty1 login session, then
@@ -17,6 +19,8 @@
   nirivana,
   fixture,
   nixosModule,
+  homeManagerModule,
+  homeManagerNixosModule,
 }:
 let
   # The harness and its nested niri config, bundled without the fixture crate
@@ -119,6 +123,39 @@ pkgs.testers.runNixOSTest {
         applications = {
           "com.test.nirivana-fixture" =
             "${fixture}/bin/nirivana-fixture --count 3 --app-id com.test.nirivana-fixture";
+        };
+      };
+    };
+
+  nodes.hm =
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
+    {
+      # Home Manager delivery for alice (EC-002: the modules are mutually
+      # exclusive, so this node does not import nixosModule).
+      imports = [
+        common
+        homeManagerNixosModule
+      ];
+
+      home-manager = {
+        useGlobalPkgs = true;
+        users.alice = {
+          imports = [ homeManagerModule ];
+          home.stateVersion = "25.11";
+          services.nirivana = {
+            enable = true;
+            snapshotIntervalSecs = 1;
+            restoreOnStartup = false;
+            applications = {
+              "com.test.nirivana-fixture" =
+                "${fixture}/bin/nirivana-fixture --count 3 --app-id com.test.nirivana-fixture";
+            };
+          };
         };
       };
     };
@@ -242,5 +279,18 @@ pkgs.testers.runNixOSTest {
             "systemctl --user show nirivana-restore.service -p Result --value | grep -q success"
         )
     )
+
+    # --- hm node: home-manager delivery (AC-003) --------------------------
+    host_wl, host_ipc = start_session(hm)
+
+    # AC-003: the daemon unit starts from the user context.
+    hm.wait_until_succeeds(alice_cmd("systemctl --user is-active nirivana.service"))
+
+    # AC-003: the daemon writes a snapshot once the model changes.
+    hm.succeed(
+        f"su - alice -c 'NIRI_SOCKET={host_ipc} niri msg action spawn -- "
+        "${fixture}/bin/nirivana-fixture --count 1 --app-id com.test.nirivana-fixture'"
+    )
+    hm.wait_until_succeeds("test -s /home/alice/.local/share/nirivana/session.json")
   '';
 }

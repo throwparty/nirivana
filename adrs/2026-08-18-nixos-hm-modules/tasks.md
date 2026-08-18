@@ -106,7 +106,7 @@ Add a second node to nix/vm-test.nix with restoreOnStartup = true: on first sess
 | Depends On | T-007 |
 | References | restore-on-startup-ac,missing-snapshot-first-boot |
 
-### T-009: VM test HM node
+### [x] T-009: VM test HM node
 
 Add a third node to nix/vm-test.nix that enables the Home Manager module via home-manager.nixosModules.home-manager for the test user, with restoreOnStartup = false. Start host niri and assert the daemon unit starts from the user context and writes a snapshot.
 

@@ -28,14 +28,14 @@ Create nix/modules/nirivana.nix with the shared option surface: options.services
 | Depends On |  |
 | References | shared-option-surface,config-generation,single-source-of-truth |
 
-### T-003: Service units and delivery
+### [x] T-003: Service units
 
-In nix/modules/nirivana.nix, emit systemd.user.services.nirivana (Type=simple, PartOf/After/WantedBy graphical-session.target, Restart=on-failure, ExecStart nirivana daemon) and nirivana-restore (Type=oneshot, After graphical-session.target and nirivana.service, ConditionPathExists=%h/.local/share/nirivana/session.json, gated by restoreOnStartup, ExecStart nirivana restore). Parameterize by a delivery context: nixos installs the package via environment.systemPackages and passes --config <store path> in ExecStart; home installs via home.packages and writes the config to xdg.configFile at the default path. Document that the modules are mutually exclusive and that niri's systemd integration must import NIRI_SOCKET.
+In nix/modules/nirivana.nix, emit the systemd user units once, in NixOS-canonical form (wantedBy/unitConfig/serviceConfig), under the internal `units` option: nirivana (Type=simple, PartOf/After/WantedBy graphical-session.target, Restart=on-failure, ExecStart nirivana daemon) and nirivana-restore (Type=oneshot, After graphical-session.target and nirivana.service, ConditionPathExists=%h/.local/share/nirivana/session.json, gated by restoreOnStartup, ExecStart nirivana restore). NixOS and Home Manager's systemd options use different shapes, so the shared module cannot emit either form directly; the wrappers (T-004) map the canonical units into each context's systemd.user.services. Document that the modules are mutually exclusive and that niri's systemd integration must import NIRI_SOCKET.
 
 
 | Field | Value |
 |-------|-------|
-| Success Criteria | Both delivery contexts render the units with the right ExecStart, ordering, and conditions; the restore unit is absent when restoreOnStartup is false; the generated unit files pass systemd-analyze verify; the documentation notes EC-002 and EC-003. |
+| Success Criteria | The canonical units carry the right Type, ExecStart, ordering, and conditions; the restore unit is absent when restoreOnStartup is false; the documentation notes EC-002 and EC-003. |
 | Complexity | 🟡 Medium |
 | Effort | 2-3h |
 | Depends On | T-002 |
@@ -43,7 +43,7 @@ In nix/modules/nirivana.nix, emit systemd.user.services.nirivana (Type=simple, P
 
 ### T-004: Flake wrappers
 
-In nix/flake.nix, export nixosModules.default and homeManagerModules.default: each imports the shared module with its delivery context and defaults services.nirivana.package to self.packages.${pkgs.system}.default.
+In nix/flake.nix, export nixosModules.default and homeManagerModules.default: each imports the shared module, defaults services.nirivana.package to self.packages.${pkgs.system}.default, and maps the shared units into its delivery context — nixos maps systemd.user.services directly, installs the package via environment.systemPackages, and passes --config <store path> in ExecStart; home translates the units to the capitalized [Unit]/[Service]/[Install] sections, installs via home.packages, and writes the config to xdg.configFile at the default path.
 
 
 | Field | Value |

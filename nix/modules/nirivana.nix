@@ -1,18 +1,19 @@
 # Shared NixOS/Home Manager module for nirivana.
 #
-# Both NixOS and Home Manager provide `systemd.user.services`, so a single
-# module body will define the service units in both contexts. This file
-# declares the option surface and renders the daemon config to TOML. The
-# rendered config is exposed through the internal `configFile` option so the
-# delivery wrappers (T-004) can hand it to the daemon with --config, or write
-# it to xdg.configFile. The service units and delivery wiring are added in
-# T-003.
-{
-  config,
-  lib,
-  pkgs,
-  ...
-}:
+# Both NixOS and Home Manager provide systemd user units, but with different
+# option shapes: NixOS uses wantedBy/unitConfig/serviceConfig, Home Manager
+# uses the capitalized [Unit]/[Service]/[Install] sections. So the shared
+# module defines the units once, in NixOS-canonical form, under the internal
+# `units` option. The delivery wrappers (T-004) map them into their context:
+# nixos installs the package via environment.systemPackages and passes
+# --config <store path> in ExecStart; home installs via home.packages and
+# writes the config to xdg.configFile at the default path.
+#
+# The modules are mutually exclusive: enable one or the other, never both
+# (EC-002). The daemon reads $NIRI_SOCKET from the session environment, which
+# niri imports into the systemd user manager at startup; without niri's
+# systemd integration the service fails fast (EC-003).
+{ config, lib, pkgs, ... }:
 let
   cfg = config.services.nirivana;
   toml = pkgs.formats.toml { };
@@ -20,6 +21,38 @@ let
     snapshot_interval_secs = cfg.snapshotIntervalSecs;
     restore_timeout_secs = cfg.restoreTimeoutSecs;
     applications = cfg.applications;
+  };
+  unitDefs = {
+    nirivana = {
+      wantedBy = [ "graphical-session.target" ];
+      unitConfig = {
+        Description = "Nirivana session management daemon";
+        PartOf = [ "graphical-session.target" ];
+        After = [ "graphical-session.target" ];
+      };
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${cfg.package}/bin/nirivana daemon";
+        Restart = "on-failure";
+      };
+    };
+    nirivana-restore = {
+      wantedBy = [ "graphical-session.target" ];
+      unitConfig = {
+        Description = "Nirivana session restore";
+        PartOf = [ "graphical-session.target" ];
+        After = [
+          "graphical-session.target"
+          "nirivana.service"
+        ];
+        # Skipped cleanly on first boot, when no snapshot exists yet (EC-001).
+        ConditionPathExists = "%h/.local/share/nirivana/session.json";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${cfg.package}/bin/nirivana restore";
+      };
+    };
   };
 in
 {
@@ -55,7 +88,19 @@ in
       internal = true;
       description = "The generated daemon config file.";
     };
+    # The systemd units in NixOS-canonical form, consumed by the wrappers (T-004).
+    units = lib.mkOption {
+      type = lib.types.attrs;
+      internal = true;
+      description = "The generated systemd user units.";
+    };
   };
 
-  config.services.nirivana.configFile = configFile;
+  config = lib.mkIf cfg.enable {
+    services.nirivana.configFile = configFile;
+    services.nirivana.units = {
+      nirivana = unitDefs.nirivana;
+    }
+    // lib.optionalAttrs cfg.restoreOnStartup { nirivana-restore = unitDefs.nirivana-restore; };
+  };
 }

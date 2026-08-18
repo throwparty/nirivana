@@ -1,6 +1,6 @@
 # NixOS and Home Manager modules
 
-**Status:** draft  **Created:** 2026-08-18  **Author:** Luke Carrier
+**Status:** implemented  **Created:** 2026-08-18  **Author:** Luke Carrier
 
 Nirivana is a Rust daemon that runs alongside the Niri window manager and provides session management (snapshot, close-windows, restore); the foundations ADR (2026-08-15) specified and largely implemented its capture/restore core. This ADR packages nirivana for NixOS users: two thin modules, one for NixOS and one for Home Manager, that configure the same thing — a systemd user service unit that starts the daemon. The NixOS module does so from the system context, the Home Manager module from the user context; you use one or the other.
 

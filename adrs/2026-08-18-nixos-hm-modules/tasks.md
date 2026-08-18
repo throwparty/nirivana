@@ -93,7 +93,7 @@ Add nix/vm-test.nix: a runNixOSTest machine node importing the NixOS module with
 | Depends On | T-004,T-005,T-006 |
 | References | vm-test,nixos-module-runs-daemon,config-surface-honoured,full-cycle-in-vm,testability,vm-display-unavailable |
 
-### T-008: VM test restore node
+### [x] T-008: VM test restore node
 
 Add a second node to nix/vm-test.nix with restoreOnStartup = true: on first session start with no snapshot, assert the restore unit is skipped (ConditionPathExists); then seed a minimal valid snapshot at ~/.local/share/nirivana/session.json, restart the session, and assert the restore unit ran and exited successfully.
 

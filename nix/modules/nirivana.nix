@@ -13,7 +13,12 @@
 # (EC-002). The daemon reads $NIRI_SOCKET from the session environment, which
 # niri imports into the systemd user manager at startup; without niri's
 # systemd integration the service fails fast (EC-003).
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.services.nirivana;
   toml = pkgs.formats.toml { };
@@ -38,6 +43,9 @@ let
     };
     nirivana-restore = {
       wantedBy = [ "graphical-session.target" ];
+      # Do not restart or start during NixOS / Home Manager activation;
+      # restore is session-start only (one-shot, graphical-session-bound).
+      restartIfChanged = false;
       unitConfig = {
         Description = "Nirivana session restore";
         PartOf = [ "graphical-session.target" ];
@@ -47,6 +55,9 @@ let
         ];
         # Skipped cleanly on first boot, when no snapshot exists yet (EC-001).
         ConditionPathExists = "%h/.local/share/nirivana/session.json";
+        # Skip when a compositor session is already running (rebuild activation),
+        # so restore does not duplicate windows that are already open.
+        ConditionPathExistsGlob = "!/run/user/*/niri-*";
       };
       serviceConfig = {
         Type = "oneshot";

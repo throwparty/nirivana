@@ -166,9 +166,15 @@
         let
           cfg = config.services.nirivana;
           # Translate NixOS-canonical units into Home Manager's capitalized
-          # section shape.
+          # section shape. Preserve activation behaviour via X-RestartIfChanged:
+          # nirivana-restore is session-start only and must not be
+          # restarted/started by sd-switch during Home Manager activation.
           toSections = _: u: {
-            Unit = u.unitConfig;
+            Unit =
+              u.unitConfig
+              // lib.optionalAttrs (u ? restartIfChanged) {
+                "X-RestartIfChanged" = u.restartIfChanged;
+              };
             Service = u.serviceConfig;
             Install.WantedBy = u.wantedBy or [ ];
           };

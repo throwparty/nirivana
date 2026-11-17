@@ -55,9 +55,6 @@ let
         ];
         # Skipped cleanly on first boot, when no snapshot exists yet (EC-001).
         ConditionPathExists = "%h/.local/share/nirivana/session.json";
-        # Skip when a compositor session is already running (rebuild activation),
-        # so restore does not duplicate windows that are already open.
-        ConditionPathExistsGlob = "!/run/user/*/niri-*";
       };
       serviceConfig = {
         Type = "oneshot";

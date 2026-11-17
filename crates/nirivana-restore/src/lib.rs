@@ -8,8 +8,10 @@
 //! `focus: false` and sized as a proportion of the working area.
 //!
 //! [`reconstruct_workspaces`] reconciles the current session's workspaces to a
-//! recorded (output, index, name) layout before any application launches
-//! (T-010), renaming and repositioning workspaces that already exist.
+//! recorded (output, position, name) layout before any application launches
+//! (T-010). Recorded ids are ephemeral, so workspaces are matched by name or
+//! relative position; missing named workspaces are created and mapped
+//! workspaces are moved to their recorded output and position.
 //!
 //! [`restore`] runs the full pipeline over a [`SnapshotDocument`]: reconstruct
 //! workspaces, then spawn each recorded application once and distribute its
@@ -184,95 +186,266 @@ fn place(
     Ok(())
 }
 
-/// Reconcile the live workspaces to a recorded (output, index, name) layout
-/// (FR-006, T-010). Call before launching any application.
+/// The mapping from each recorded workspace id to its live counterpart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceMapping {
+    live: HashMap<u64, u64>,
+    actions: usize,
+}
+
+impl WorkspaceMapping {
+    /// The live workspace id for a recorded workspace id.
+    pub fn live_id(&self, recorded_id: u64) -> Option<u64> {
+        self.live.get(&recorded_id).copied()
+    }
+
+    /// Number of niri actions issued while reconciling.
+    pub fn actions(&self) -> usize {
+        self.actions
+    }
+}
+
+/// Reconcile the live workspaces to a recorded layout (FR-006, T-010). Call
+/// before launching any application.
 ///
-/// Recorded workspaces are matched to live workspaces by stable id, so the
-/// plan only touches workspaces that already exist; recorded workspaces with
-/// no live counterpart are left for the window-driven creation path, and live
-/// workspaces with no recorded counterpart are left untouched (idempotent
-/// restore, EC-008). Moves are ordered so index reorders resolve cleanly
-/// (descending target index), and every reference names the workspace by id so
-/// the focused workspace is never used implicitly.
+/// Workspace ids are ephemeral: they are allocated per compositor run and are
+/// not stable across a restart (niri's IPC documentation explicitly says not
+/// to rely on them). Recorded workspaces are therefore matched by name when
+/// named, and otherwise by their ordinal position on the output. Missing named
+/// workspaces are created on their recorded output, mapped workspaces are
+/// moved there if necessary, and mapped workspaces are reordered to the
+/// recorded positions. Live workspaces with no recorded counterpart are left
+/// untouched (idempotent restore, EC-008).
 ///
-/// Returns the number of actions issued; responses are not inspected, matching
-/// [`place`].
+/// Returns the recorded id to live id mapping and the number of actions
+/// issued; responses are not inspected, matching [`place`].
 pub fn reconstruct_workspaces(
     actions: &mut impl IpcClient,
     recorded: &[RecordedWorkspace],
     live: &[Workspace],
-) -> Result<usize, Error> {
-    let plan = plan_reconstruction(recorded, live);
-    for request in &plan {
-        actions.request(request.clone())?;
+) -> Result<WorkspaceMapping, Error> {
+    let mut state = live.to_vec();
+    let mut actions_issued = 0;
+    // Named mappings are enough to decide which workspaces to create; leave
+    // unnamed slots unclaimed so a trailing empty can be renamed if needed.
+    let mut mapping = map_named_workspaces(recorded, &state);
+
+    // Create named workspaces that do not exist yet, on their recorded output.
+    // Each creation can add a trailing empty workspace, so re-read the state
+    // before deciding the next target.
+    for (output, recs) in recorded_by_output(recorded) {
+        for (ordinal, r) in recs.iter().enumerate() {
+            let Some(name) = &r.name else { continue };
+            if mapping.contains_key(&r.id) {
+                continue;
+            }
+            if state.iter().any(|ws| ws.name.as_deref() == Some(name)) {
+                continue;
+            }
+            let Some(target) = naming_target(&state, output, ordinal, &mapping) else {
+                continue;
+            };
+            actions.request(Request::Action(Action::SetWorkspaceName {
+                name: name.clone(),
+                workspace: Some(by_id(target)),
+            }))?;
+            actions_issued += 1;
+            state = fetch_workspaces(actions)?;
+            mapping = map_named_workspaces(recorded, &state);
+        }
     }
-    Ok(plan.len())
+
+    // Match unnamed workspaces once every named workspace exists.
+    mapping = map_workspaces(recorded, &state);
+
+    // Named workspaces are global in niri; put them back on their recorded
+    // output before ordering them.
+    let mut moved_output = false;
+    for r in recorded {
+        let Some(live_id) = mapping.get(&r.id).copied() else {
+            continue;
+        };
+        let Some(ws) = state.iter().find(|ws| ws.id == live_id) else {
+            continue;
+        };
+        if ws.output.as_deref() == Some(r.output.as_str()) {
+            continue;
+        }
+        actions.request(Request::Action(Action::MoveWorkspaceToMonitor {
+            output: r.output.clone(),
+            reference: Some(by_id(live_id)),
+        }))?;
+        actions_issued += 1;
+        moved_output = true;
+    }
+    if moved_output {
+        state = fetch_workspaces(actions)?;
+        mapping = map_workspaces(recorded, &state);
+    }
+
+    for request in plan_reorder(recorded, &state, &mapping) {
+        actions.request(request)?;
+        actions_issued += 1;
+    }
+
+    Ok(WorkspaceMapping {
+        live: mapping,
+        actions: actions_issued,
+    })
+}
+
+/// Group recorded workspaces by output, ordered by their recorded position.
+fn recorded_by_output(recorded: &[RecordedWorkspace]) -> BTreeMap<&str, Vec<&RecordedWorkspace>> {
+    let mut by_output: BTreeMap<&str, Vec<&RecordedWorkspace>> = BTreeMap::new();
+    for r in recorded {
+        by_output.entry(r.output.as_str()).or_default().push(r);
+    }
+    for recs in by_output.values_mut() {
+        recs.sort_by_key(|r| r.index);
+    }
+    by_output
+}
+
+/// Live workspaces on an output, ordered by their current position.
+fn live_on_output<'a>(live: &'a [Workspace], output: &str) -> Vec<&'a Workspace> {
+    let mut workspaces: Vec<&Workspace> = live
+        .iter()
+        .filter(|ws| ws.output.as_deref() == Some(output))
+        .collect();
+    workspaces.sort_by_key(|ws| ws.idx);
+    workspaces
+}
+
+/// Match recorded named workspaces to live workspaces by name.
+fn map_named_workspaces(recorded: &[RecordedWorkspace], live: &[Workspace]) -> HashMap<u64, u64> {
+    let mut mapping = HashMap::new();
+    let mut claimed = HashSet::new();
+
+    for r in recorded {
+        let Some(name) = &r.name else { continue };
+        if let Some(ws) = live
+            .iter()
+            .find(|ws| ws.name.as_deref() == Some(name) && !claimed.contains(&ws.id))
+        {
+            mapping.insert(r.id, ws.id);
+            claimed.insert(ws.id);
+        }
+    }
+
+    mapping
+}
+
+/// Match recorded workspaces to live workspaces by name, then by ordinal
+/// position for unnamed workspaces.
+fn map_workspaces(recorded: &[RecordedWorkspace], live: &[Workspace]) -> HashMap<u64, u64> {
+    let mut mapping = map_named_workspaces(recorded, live);
+    let mut claimed: HashSet<u64> = mapping.values().copied().collect();
+
+    for (output, recs) in recorded_by_output(recorded) {
+        let live_on = live_on_output(live, output);
+        for (ordinal, r) in recs.iter().enumerate() {
+            if r.name.is_some() || mapping.contains_key(&r.id) {
+                continue;
+            }
+            // Prefer the workspace already at the recorded position, then the
+            // next unnamed workspace, since named workspaces may occupy slots.
+            let candidate = live_on
+                .get(ordinal)
+                .filter(|ws| ws.name.is_none() && !claimed.contains(&ws.id))
+                .copied()
+                .or_else(|| {
+                    live_on
+                        .iter()
+                        .skip(ordinal)
+                        .find(|ws| ws.name.is_none() && !claimed.contains(&ws.id))
+                        .copied()
+                });
+            let Some(ws) = candidate else {
+                continue;
+            };
+            mapping.insert(r.id, ws.id);
+            claimed.insert(ws.id);
+        }
+    }
+
+    mapping
+}
+
+/// Pick the workspace to rename for a missing named workspace: the empty
+/// workspace already at the recorded position, or the trailing empty.
+fn naming_target(
+    live: &[Workspace],
+    output: &str,
+    ordinal: usize,
+    mapping: &HashMap<u64, u64>,
+) -> Option<u64> {
+    let claimed: HashSet<u64> = mapping.values().copied().collect();
+    let live_on = live_on_output(live, output);
+
+    if let Some(ws) = live_on.get(ordinal) {
+        if ws.name.is_none() && ws.active_window_id.is_none() && !claimed.contains(&ws.id) {
+            return Some(ws.id);
+        }
+    }
+
+    live_on
+        .iter()
+        .rev()
+        .find(|ws| ws.name.is_none() && ws.active_window_id.is_none() && !claimed.contains(&ws.id))
+        .map(|ws| ws.id)
+}
+
+/// Read the current workspace list (request-mode connection).
+fn fetch_workspaces(actions: &mut impl IpcClient) -> Result<Vec<Workspace>, Error> {
+    match actions.request(Request::Workspaces)? {
+        Response::Workspaces(workspaces) => Ok(workspaces),
+        other => Err(Error::Niri(format!(
+            "unexpected response to Workspaces: {other:?}"
+        ))),
+    }
+}
+
+/// Compute the moves that put every mapped workspace at its recorded ordinal
+/// position on its output.
+///
+/// Targets are processed in recorded order: each is moved to its final
+/// position, so earlier positions are already settled. Unmapped live
+/// workspaces shift along with the moves and are otherwise left alone.
+fn plan_reorder(
+    recorded: &[RecordedWorkspace],
+    live: &[Workspace],
+    mapping: &HashMap<u64, u64>,
+) -> Vec<Request> {
+    let mut requests = Vec::new();
+
+    for (output, recs) in recorded_by_output(recorded) {
+        let live_on = live_on_output(live, output);
+        let mut current: Vec<u64> = live_on.iter().map(|ws| ws.id).collect();
+        for (ordinal, r) in recs.iter().enumerate() {
+            let Some(live_id) = mapping.get(&r.id).copied() else {
+                continue;
+            };
+            let Some(position) = current.iter().position(|id| *id == live_id) else {
+                continue;
+            };
+            if position == ordinal || ordinal >= current.len() {
+                continue;
+            }
+            current.remove(position);
+            current.insert(ordinal, live_id);
+            requests.push(Request::Action(Action::MoveWorkspaceToIndex {
+                index: ordinal + 1,
+                reference: Some(by_id(live_id)),
+            }));
+        }
+    }
+
+    requests
 }
 
 /// The reference used to target a workspace by its stable id.
 fn by_id(id: u64) -> WorkspaceReferenceArg {
     WorkspaceReferenceArg::Id(id)
-}
-
-/// Compute the action sequence that reconciles `live` to `recorded`.
-///
-/// Returns [`Request::Action`]s in a safe order: monitor moves first (they
-/// leave the output being reordered), then index moves (descending target
-/// index per output, so earlier moves are not disturbed by later ones), then
-/// renames.
-fn plan_reconstruction(recorded: &[RecordedWorkspace], live: &[Workspace]) -> Vec<Request> {
-    let live_by_id: HashMap<u64, &Workspace> = live.iter().map(|ws| (ws.id, ws)).collect();
-    let present: Vec<&RecordedWorkspace> = recorded
-        .iter()
-        .filter(|r| live_by_id.contains_key(&r.id))
-        .collect();
-
-    let mut requests = Vec::new();
-
-    for r in present
-        .iter()
-        .filter(|r| live_by_id[&r.id].output.as_deref() != Some(r.output.as_str()))
-    {
-        requests.push(Request::Action(Action::MoveWorkspaceToMonitor {
-            output: r.output.clone(),
-            reference: Some(by_id(r.id)),
-        }));
-    }
-
-    let mut by_output: BTreeMap<&str, Vec<&RecordedWorkspace>> = BTreeMap::new();
-    for r in &present {
-        by_output.entry(r.output.as_str()).or_default().push(r);
-    }
-    for (_, mut recs) in by_output {
-        recs.sort_by_key(|r| std::cmp::Reverse(r.index));
-        for r in recs {
-            if live_by_id[&r.id].idx != r.index {
-                requests.push(Request::Action(Action::MoveWorkspaceToIndex {
-                    index: r.index as usize,
-                    reference: Some(by_id(r.id)),
-                }));
-            }
-        }
-    }
-
-    for r in &present {
-        let live = live_by_id[&r.id];
-        let name_matches = match (&live.name, &r.name) {
-            (Some(l), Some(r)) => l == r,
-            (None, None) => true,
-            _ => false,
-        };
-        if let Some(name) = &r.name {
-            if !name_matches {
-                requests.push(Request::Action(Action::SetWorkspaceName {
-                    name: name.clone(),
-                    workspace: Some(by_id(r.id)),
-                }));
-            }
-        }
-    }
-
-    requests
 }
 
 /// The outcome of restoring one recorded application.
@@ -354,16 +527,21 @@ pub fn restore<E: Fn(&str) -> bool>(
     let mut skipped_workspaces: Vec<String> = Vec::new();
     for (output, by_index) in &doc.workspaces {
         for (&index, record) in by_index {
-            if connected.contains(output.as_str()) {
-                recorded.push(RecordedWorkspace {
-                    id: record.id,
-                    index,
-                    name: record.name.clone(),
-                    output: output.clone(),
-                });
-            } else {
+            if !connected.contains(output.as_str()) {
                 skipped_workspaces.push(format!("{}/{}", output, record.id));
+                continue;
             }
+            // The trailing empty workspace is a niri implementation detail,
+            // not a restoration target.
+            if record.window_ids.is_empty() && record.name.is_none() {
+                continue;
+            }
+            recorded.push(RecordedWorkspace {
+                id: record.id,
+                index,
+                name: record.name.clone(),
+                output: output.clone(),
+            });
         }
     }
     skipped_workspaces.sort_unstable();
@@ -376,7 +554,7 @@ pub fn restore<E: Fn(&str) -> bool>(
             )))
         }
     };
-    let reconstructed_workspaces = reconstruct_workspaces(actions, &recorded, &live)?;
+    let workspace_mapping = reconstruct_workspaces(actions, &recorded, &live)?;
 
     events.subscribe()?;
 
@@ -435,7 +613,7 @@ pub fn restore<E: Fn(&str) -> bool>(
         let placements: Vec<Placement> = app
             .window_ids
             .iter()
-            .filter_map(|window_id| placement_for(doc, *window_id, &connected))
+            .filter_map(|window_id| placement_for(doc, *window_id, &connected, &workspace_mapping))
             .collect();
 
         let outcome = match spawn_and_distribute(
@@ -468,22 +646,24 @@ pub fn restore<E: Fn(&str) -> bool>(
     }
 
     Ok(RestoreReport {
-        reconstructed_workspaces,
+        reconstructed_workspaces: workspace_mapping.actions(),
         skipped_workspaces,
         launches,
     })
 }
 
-/// The placement for a recorded window: its workspace by stable id, sized as a
-/// proportion of the owning output's working area.
+/// The placement for a recorded window: its workspace by the reconciled live
+/// id, sized as a proportion of the owning output's working area.
 ///
 /// Windows whose workspace lives on an output that is not connected at restore
 /// time get no placement; they are left wherever they appear rather than moved
-/// onto a guessed output (EC-004).
+/// onto a guessed output (EC-004). Windows whose recorded workspace could not
+/// be matched or recreated are also left alone.
 fn placement_for(
     doc: &SnapshotDocument,
     window_id: u64,
     connected: &HashSet<String>,
+    mapping: &WorkspaceMapping,
 ) -> Option<Placement> {
     let window = doc.windows.get(&window_id)?;
     let workspace_id = window.workspace_id?;
@@ -497,7 +677,7 @@ fn placement_for(
         return None;
     }
     Some(Placement {
-        workspace: WorkspaceReferenceArg::Id(workspace_id),
+        workspace: by_id(mapping.live_id(workspace_id)?),
         size: window_proportion(doc, output, window),
     })
 }
@@ -857,134 +1037,232 @@ mod tests {
     fn no_actions_when_layout_already_matches() {
         let mut actions = MockIpc::new();
         let recorded = vec![recorded(1, 0, Some("meta"), "eDP-1")];
-        let live = vec![workspace(1, 0, Some("meta"), "eDP-1")];
+        // Same workspace, new compositor: the live id is unrelated.
+        let live = vec![workspace(999, 0, Some("meta"), "eDP-1")];
 
-        let count = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
-        assert_eq!(count, 0);
+        assert_eq!(mapping.actions(), 0);
+        assert_eq!(mapping.live_id(1), Some(999));
         assert!(actions.requests().is_empty(), "layout already matches");
     }
 
     #[test]
-    fn renames_workspace_to_recorded_name() {
+    fn creates_a_missing_named_workspace_instead_of_renaming() {
         let mut actions = MockIpc::new();
         let recorded = vec![recorded(1, 0, Some("meta"), "eDP-1")];
-        let live = vec![workspace(1, 0, Some("old"), "eDP-1")];
+        let live = vec![
+            workspace(1, 0, Some("old"), "eDP-1"),
+            workspace(2, 1, None::<String>, "eDP-1"),
+        ];
+        // After naming the trailing empty workspace, niri appends another
+        // empty at the bottom.
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![
+            workspace(1, 0, Some("old"), "eDP-1"),
+            workspace(2, 1, Some("meta"), "eDP-1"),
+            workspace(3, 2, None::<String>, "eDP-1"),
+        ]));
 
-        reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
+        assert_eq!(mapping.live_id(1), Some(2), "mapped to the new named one");
+        assert!(
+            actions.requests().iter().any(|request| matches!(
+                request,
+                Request::Action(Action::SetWorkspaceName {
+                    name,
+                    workspace: Some(WorkspaceReferenceArg::Id(2)),
+                }) if name == "meta"
+            )),
+            "the trailing empty is named"
+        );
+        assert!(
+            !actions.requests().iter().any(|request| matches!(
+                request,
+                Request::Action(Action::SetWorkspaceName {
+                    workspace: Some(WorkspaceReferenceArg::Id(1)),
+                    ..
+                })
+            )),
+            "the pre-existing workspace keeps its name"
+        );
+    }
+
+    #[test]
+    fn creates_missing_named_workspaces_in_recorded_order() {
+        let mut actions = MockIpc::new();
+        let recorded = vec![
+            recorded(1, 0, Some("meta"), "eDP-1"),
+            recorded(2, 1, Some("agentkit"), "eDP-1"),
+        ];
+        let live = vec![workspace(10, 1, None::<String>, "eDP-1")];
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![
+            workspace(10, 1, Some("meta"), "eDP-1"),
+            workspace(11, 2, None::<String>, "eDP-1"),
+        ]));
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![
+            workspace(10, 1, Some("meta"), "eDP-1"),
+            workspace(11, 2, Some("agentkit"), "eDP-1"),
+            workspace(12, 3, None::<String>, "eDP-1"),
+        ]));
+
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+
+        assert_eq!(mapping.live_id(1), Some(10));
+        assert_eq!(mapping.live_id(2), Some(11));
+        assert_eq!(mapping.actions(), 2);
         assert!(matches!(
             &actions.requests()[0],
             Request::Action(Action::SetWorkspaceName {
                 name,
-                workspace: Some(WorkspaceReferenceArg::Id(1)),
+                workspace: Some(WorkspaceReferenceArg::Id(10)),
             }) if name == "meta"
+        ));
+        assert!(matches!(
+            &actions.requests()[2],
+            Request::Action(Action::SetWorkspaceName {
+                name,
+                workspace: Some(WorkspaceReferenceArg::Id(11)),
+            }) if name == "agentkit"
         ));
     }
 
     #[test]
-    fn repositions_workspace_to_recorded_index() {
+    fn reorders_mapped_workspaces_to_recorded_positions() {
         let mut actions = MockIpc::new();
-        let recorded = vec![recorded(1, 2, None, "eDP-1")];
-        let live = vec![workspace(1, 0, None::<String>, "eDP-1")];
+        // Recorded order is "second", "first"; live order is the reverse.
+        let recorded = vec![
+            recorded(1, 0, Some("second"), "eDP-1"),
+            recorded(2, 1, Some("first"), "eDP-1"),
+        ];
+        let live = vec![
+            workspace(10, 1, Some("first"), "eDP-1"),
+            workspace(11, 2, Some("second"), "eDP-1"),
+        ];
 
-        reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
+        assert_eq!(mapping.live_id(1), Some(11));
+        assert_eq!(mapping.live_id(2), Some(10));
+        assert_eq!(mapping.actions(), 1, "one move puts both in order");
         assert!(matches!(
             &actions.requests()[0],
             Request::Action(Action::MoveWorkspaceToIndex {
-                index: 2,
-                reference: Some(WorkspaceReferenceArg::Id(1)),
+                index: 1,
+                reference: Some(WorkspaceReferenceArg::Id(11)),
             })
         ));
     }
 
     #[test]
-    fn moves_workspace_across_outputs_then_sets_index() {
+    fn moves_a_named_workspace_to_its_recorded_output() {
         let mut actions = MockIpc::new();
-        let recorded = vec![recorded(1, 1, None, "HDMI-A-1")];
-        let live = vec![workspace(1, 0, None::<String>, "eDP-1")];
+        let recorded = vec![recorded(1, 0, Some("meta"), "HDMI-A-1")];
+        let live = vec![workspace(10, 1, Some("meta"), "eDP-1")];
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![workspace(
+            10,
+            1,
+            Some("meta"),
+            "HDMI-A-1",
+        )]));
 
-        reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
+        assert_eq!(mapping.live_id(1), Some(10));
         assert!(matches!(
             &actions.requests()[0],
             Request::Action(Action::MoveWorkspaceToMonitor {
                 output,
-                reference: Some(WorkspaceReferenceArg::Id(1)),
+                reference: Some(WorkspaceReferenceArg::Id(10)),
             }) if output == "HDMI-A-1"
-        ));
-        assert!(matches!(
-            &actions.requests()[1],
-            Request::Action(Action::MoveWorkspaceToIndex {
-                index: 1,
-                reference: Some(WorkspaceReferenceArg::Id(1)),
-            })
         ));
     }
 
     #[test]
-    fn index_reorder_emits_descending_target_index_per_output() {
+    fn moves_named_workspaces_between_outputs() {
         let mut actions = MockIpc::new();
-        // Recorded wants ids 2, 1 reordered on one output; reverse order here
-        // is the interesting case the descending ordering resolves cleanly.
-        let recorded = vec![recorded(1, 1, None, "eDP-1"), recorded(2, 0, None, "eDP-1")];
-        let live = vec![
-            workspace(1, 0, None::<String>, "eDP-1"),
-            workspace(2, 1, None::<String>, "eDP-1"),
+        let recorded = vec![
+            recorded(1, 0, Some("meta"), "HDMI-A-1"),
+            recorded(2, 0, Some("web"), "eDP-1"),
         ];
+        let live = vec![
+            workspace(10, 1, Some("meta"), "eDP-1"),
+            workspace(11, 1, Some("web"), "HDMI-A-1"),
+        ];
+        actions.reply(Response::Handled);
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![
+            workspace(10, 1, Some("meta"), "HDMI-A-1"),
+            workspace(11, 1, Some("web"), "eDP-1"),
+        ]));
 
-        reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
-        assert!(matches!(
-            &actions.requests()[0],
-            Request::Action(Action::MoveWorkspaceToIndex {
-                index: 1,
-                reference: Some(WorkspaceReferenceArg::Id(1)),
+        assert_eq!(mapping.live_id(1), Some(10));
+        assert_eq!(mapping.live_id(2), Some(11));
+        let moves: Vec<_> = actions
+            .requests()
+            .iter()
+            .filter_map(|request| match request {
+                Request::Action(Action::MoveWorkspaceToMonitor { output, reference }) => {
+                    Some((output.as_str(), reference.clone()))
+                }
+                _ => None,
             })
-        ));
-        assert!(matches!(
-            &actions.requests()[1],
-            Request::Action(Action::MoveWorkspaceToIndex {
-                index: 0,
-                reference: Some(WorkspaceReferenceArg::Id(2)),
-            })
-        ));
+            .collect();
+        assert_eq!(
+            moves,
+            vec![
+                ("HDMI-A-1", Some(WorkspaceReferenceArg::Id(10))),
+                ("eDP-1", Some(WorkspaceReferenceArg::Id(11))),
+            ]
+        );
     }
 
     #[test]
     fn unmatched_workspaces_are_left_untouched() {
         let mut actions = MockIpc::new();
-        let recorded = vec![recorded(1, 0, None, "eDP-1")];
-        // id 2 is live but not recorded; id 99 is recorded but not live.
+        let recorded = vec![recorded(1, 0, Some("meta"), "eDP-1")];
+        // id 11 is live but not recorded.
         let live = vec![
-            workspace(1, 0, None::<String>, "eDP-1"),
-            workspace(2, 1, None::<String>, "eDP-1"),
+            workspace(10, 1, Some("meta"), "eDP-1"),
+            workspace(11, 2, Some("other"), "eDP-1"),
         ];
 
-        let count = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
+        let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
-        assert_eq!(count, 0);
+        assert_eq!(mapping.actions(), 0);
         assert!(actions.requests().is_empty());
     }
 
     #[test]
     fn all_references_target_workspaces_by_id_never_focused() {
         let mut actions = MockIpc::new();
-        let recorded = vec![recorded(1, 2, Some("meta"), "HDMI-A-1")];
-        let live = vec![workspace(1, 0, Some("old"), "eDP-1")];
+        let recorded = vec![recorded(1, 0, Some("meta"), "HDMI-A-1")];
+        let live = vec![workspace(10, 1, Some("meta"), "eDP-1")];
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![workspace(
+            10,
+            1,
+            Some("meta"),
+            "HDMI-A-1",
+        )]));
 
         reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
 
         for request in actions.requests() {
-            let by_id = match request {
+            let reference = match request {
                 Request::Action(Action::SetWorkspaceName { workspace, .. }) => workspace,
                 Request::Action(Action::MoveWorkspaceToIndex { reference, .. }) => reference,
                 Request::Action(Action::MoveWorkspaceToMonitor { reference, .. }) => reference,
                 _ => continue,
             };
             assert!(
-                matches!(by_id, Some(WorkspaceReferenceArg::Id(_))),
+                matches!(reference, Some(WorkspaceReferenceArg::Id(_))),
                 "workspace targeted by id so the focused workspace is never implicit: {request:?}"
             );
         }
@@ -1027,6 +1305,15 @@ mod tests {
         actions.reply(Response::Workspaces(vec![
             workspace(1, 1, Some("other"), "eDP-1"),
             workspace(2, 0, Some("web"), "eDP-1"),
+            workspace(3, 2, None::<String>, "eDP-1"),
+        ]));
+        // Naming the trailing empty workspace creates another empty below it.
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![
+            workspace(1, 1, Some("other"), "eDP-1"),
+            workspace(2, 0, Some("web"), "eDP-1"),
+            workspace(3, 2, Some("meta"), "eDP-1"),
+            workspace(4, 3, None::<String>, "eDP-1"),
         ]));
         let mut events = MockIpc::new();
         events.event(window_opened_or_changed(window(
@@ -1111,7 +1398,8 @@ mod tests {
             }
         }
 
-        // The first window goes to recorded workspace id 1, sized proportionally.
+        // The first window goes to the created workspace for recorded id 1,
+        // sized proportionally.
         let placed: Vec<_> = requests[spawn_at..]
             .iter()
             .filter_map(|r| match r {
@@ -1119,7 +1407,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(placed, vec![&WorkspaceReferenceArg::Id(1); 2]);
+        assert_eq!(placed, vec![&WorkspaceReferenceArg::Id(3); 2]);
     }
 
     #[test]
@@ -1205,10 +1493,14 @@ mod tests {
             )]),
         );
 
-        let placement =
-            placement_for(&doc, 40, &all_connected()).expect("placement for recorded window");
+        let mapping = WorkspaceMapping {
+            live: HashMap::from([(1, 42)]),
+            actions: 0,
+        };
+        let placement = placement_for(&doc, 40, &all_connected(), &mapping)
+            .expect("placement for recorded window");
 
-        assert!(matches!(placement.workspace, WorkspaceReferenceArg::Id(1)));
+        assert!(matches!(placement.workspace, WorkspaceReferenceArg::Id(42)));
         // 800x600 window on a 1920x1200 output (logical scale 1.0).
         let (w, h) = placement.size.expect("a size is recorded");
         assert_eq!(w, 800.0 / 1920.0);

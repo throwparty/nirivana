@@ -216,6 +216,14 @@ mod tests {
     }
 
     #[test]
+    fn decodes_touchpad_toggled() {
+        match decode_event(r#"{"TouchpadToggled":{"on":true}}"#) {
+            Decoded::Event(Event::TouchpadToggled { on }) => assert!(on),
+            other => panic!("expected a TouchpadToggled event, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn reports_the_name_of_an_unknown_event() {
         match decode_event(r#"{"FutureEvent":{"value":1}}"#) {
             Decoded::Unsupported {

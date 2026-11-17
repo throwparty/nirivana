@@ -95,6 +95,7 @@ pub fn output(name: &str) -> Output {
         is_custom_mode: false,
         vrr_supported: true,
         vrr_enabled: false,
+        max_bpc: None,
         logical: Some(LogicalOutput {
             x: 0,
             y: 0,

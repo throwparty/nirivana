@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use niri_ipc::{Event, Reply, Request, Response};
+use serde_json::Value;
 
 use crate::error::Error;
 use crate::{IpcClient, PollEvent};
@@ -85,13 +86,17 @@ impl IpcClient for SocketClient {
             return Err(Error::Socket("not subscribed to the event stream".into()));
         }
 
-        let mut buf = String::new();
-        let n = self.reader.read_line(&mut buf)?;
-        if n == 0 {
-            return Ok(None);
+        loop {
+            let mut buf = String::new();
+            let n = self.reader.read_line(&mut buf)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            match decode_event(&buf) {
+                Decoded::Event(event) => return Ok(Some(event)),
+                Decoded::Unsupported { name, reason } => warn_unsupported(name.as_deref(), &reason),
+            }
         }
-        let event = serde_json::from_str(&buf)?;
-        Ok(Some(event))
     }
 
     fn poll_event(&mut self, timeout: Duration) -> Result<PollEvent, Error> {
@@ -108,10 +113,12 @@ impl IpcClient for SocketClient {
             let mut buf = String::new();
             match self.reader.read_line(&mut buf) {
                 Ok(0) => return Ok(PollEvent::Eof),
-                Ok(_) => {
-                    let event = serde_json::from_str(&buf)?;
-                    return Ok(PollEvent::Event(event));
-                }
+                Ok(_) => match decode_event(&buf) {
+                    Decoded::Event(event) => return Ok(PollEvent::Event(event)),
+                    Decoded::Unsupported { name, reason } => {
+                        warn_unsupported(name.as_deref(), &reason);
+                    }
+                },
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -124,6 +131,101 @@ impl IpcClient for SocketClient {
                 }
                 Err(e) => return Err(Error::Io(e)),
             }
+        }
+    }
+}
+
+/// One decoded event line.
+#[derive(Debug)]
+enum Decoded {
+    /// A known event.
+    Event(Event),
+    /// A valid JSON line that this client cannot decode into a known event.
+    Unsupported {
+        /// The event name (the single top-level key), when one was present.
+        name: Option<String>,
+        /// The decode error.
+        reason: String,
+    },
+}
+
+/// Decode one event line, naming the event when the JSON line has one.
+///
+/// Niri adds new event variants between releases, so an unknown variant is a
+/// normal condition rather than a fatal error. The caller warns and skips it.
+fn decode_event(line: &str) -> Decoded {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(e) => {
+            return Decoded::Unsupported {
+                name: None,
+                reason: e.to_string(),
+            }
+        }
+    };
+    let name = value
+        .as_object()
+        .and_then(|object| object.keys().next())
+        .cloned();
+
+    match serde_json::from_value(value) {
+        Ok(event) => Decoded::Event(event),
+        Err(e) => Decoded::Unsupported {
+            name,
+            reason: e.to_string(),
+        },
+    }
+}
+
+/// Warn about an event we could not decode, and carry on.
+fn warn_unsupported(name: Option<&str>, reason: &str) {
+    match name {
+        Some(name) => eprintln!("warning: ignoring unsupported niri event {name}: {reason}"),
+        None => eprintln!("warning: ignoring malformed niri event: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_a_known_event() {
+        match decode_event(r#"{"WindowClosed":{"id":7}}"#) {
+            Decoded::Event(Event::WindowClosed { id }) => assert_eq!(id, 7),
+            other => panic!("expected a WindowClosed event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reports_the_name_of_an_unknown_event() {
+        match decode_event(r#"{"FutureEvent":{"value":1}}"#) {
+            Decoded::Unsupported {
+                name: Some(name),
+                reason,
+            } => {
+                assert_eq!(name, "FutureEvent");
+                assert!(reason.contains("unknown variant"), "{reason}");
+            }
+            other => panic!("expected an unsupported event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reports_a_malformed_line_without_a_name() {
+        match decode_event(r#"{"WindowClosed":"#) {
+            Decoded::Unsupported { name: None, .. } => {}
+            other => panic!("expected an unnamed malformed event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reports_a_known_event_with_a_bad_payload() {
+        match decode_event(r#"{"WindowClosed":{"id":"not-a-number"}}"#) {
+            Decoded::Unsupported {
+                name: Some(name), ..
+            } => assert_eq!(name, "WindowClosed"),
+            other => panic!("expected a named unsupported event, got {other:?}"),
         }
     }
 }

@@ -7,7 +7,7 @@ Session save and restore for Niri.
 From this repository:
 
 ```sh
-nix build nix#default
+nix build ./nix#default
 # binary at ./result/bin/nirivana
 ```
 
@@ -18,9 +18,12 @@ nix build nix#default
 - `nirivana snapshot` — capture the live session to the versioned snapshot
   document (default `~/.local/share/nirivana/session.json`).
 - `nirivana restore` — recreate a snapshot's session state: reconstruct the
-  recorded workspace layout, spawn each recorded application once, and
-  distribute its windows to their recorded workspaces. Pre-existing and
-  unmatched windows are left untouched.
+  recorded workspace layout, launch each recorded application according to its
+  policy, and distribute its windows to their recorded workspaces.
+  Pre-existing and unmatched windows are left untouched.
+- `nirivana apply <preset>` — open a named workspace preset from the config,
+  substituting `{variable}` values supplied with `--var`. The workspace is
+  created if needed and focused afterwards unless `--no-focus` is passed.
 - `nirivana daemon` — capture loop that folds the Niri event stream and writes
   the snapshot at most once per `snapshot_interval_secs`, only when the model
   changed.
@@ -37,26 +40,69 @@ directory (`~/.config/nirivana/config.toml` on Linux). A missing file is a
 no-op config.
 
 ```toml
-# Launch command overrides, keyed by app_id. These take precedence over
-# executables inferred from /proc/<pid>/exe; useful for interpreter-wrapped
-# executables whose /proc link does not describe the real command.
-[applications]
-libreoffice = "soffice --writer"
-inkscape = "inkscape --batch-process"
-firefox = "firefox --class office"
+# Per-app_id launch policy and command overrides. Quote app_ids containing dots.
+[applications."com.mitchellh.ghostty"]
+command = ["ghostty", "--working-directory", "/home/me/Code"]
+policy = "single"
+cwd = "/home/me/Code"
 
-# Seconds to wait for an application's recorded windows during restore before
-# abandoning it and continuing.
+[applications."com.mitchellh.ghostty".env]
+TERM = "xterm-256color"
+
+[applications.firefox]
+command = ["firefox"]
+policy = "session"
+
+# Seconds to wait for an application's windows during restore before abandoning
+# it and continuing.
 restore_timeout_secs = 30
 
 # Minimum seconds between daemon snapshot writes. Only models whose state
 # changed since the previous write produce a write.
 snapshot_interval_secs = 300
+
+# A named workspace preset. `index` is the 1-based position on the output.
+[[presets]]
+name = "agentkit"
+workspace = "agentkit"
+output = "eDP-1"
+index = 2
+
+[[presets.windows]]
+command = ["ghostty", "--working-directory", "{root}"]
+cwd = "{root}"
+size = [0.5, 0.5]
+
+[[presets.windows]]
+command = ["zed", "{root}"]
+size = [0.5, 0.5]
+
+[[presets.windows]]
+command = ["firefox", "--new-window", "{url}"]
+app_id = "firefox"
+policy = "session"
 ```
 
-- `[applications]` — map `app_id` to a launch command. Overrides always win
-  over inferred paths, and let an application restart even when inference
-  failed.
+- `[applications.<app_id>]` — `command` is an argv array; no shell
+  interpretation or whitespace splitting is performed. `cwd` and `env` set the
+  launch directory and environment. `policy` defaults to `single`:
+
+  - `single` — launch once and place every recorded window (the default).
+  - `session` — skip the launch when a window with this `app_id` is already
+    open; otherwise launch once and let the application restore itself. Its
+    windows are not placed.
+  - `per-window` — launch once per recorded window and place the window each
+    launch produces.
+  - `ignore` — never launch or place this application.
+
+- `[[presets]]` — a named workspace layout. `workspace` is required; `output`
+  and `index` are optional. Each `[[presets.windows]]` entry is launched once,
+  in order, and its window is placed on the preset workspace. `app_id` is used
+  for `session` detection and as a matching fallback. `size` is
+  `[width, height]` as fractions of the working area. `{variable}` placeholders
+  in commands, `cwd`, `env` values, `workspace`, and `output` are supplied by
+  `nirivana apply --var key=value`.
+
 - `restore_timeout_secs` — restore waits up to this long per application, then
   moves on.
 - `snapshot_interval_secs` — the daemon's minimum write cadence.
@@ -64,12 +110,17 @@ snapshot_interval_secs = 300
 
 ## Restore
 
-Restore is non-destructive: it reconstructs workspace layout, then spawns each
-recorded application and places its windows. Applications whose executable no
-longer exists (e.g. a /nix/store path gone after an upgrade) are skipped, and
-those that time out waiting for windows are reported and left behind. The
-summary covers every application: placed windows, timeouts, skips, and
-failures.
+Restore is non-destructive: it reconstructs workspace layout by name and
+position (never by ephemeral workspace id), then launches each recorded
+application according to its policy and places its windows. Applications whose
+executable no longer exists (e.g. a /nix/store path gone after an upgrade) are
+skipped, and those that time out waiting for windows are reported and left
+behind. The summary covers every application: placed windows, timeouts, skips,
+failures, and workspaces that could not be matched or created.
+
+Launches are correlated with their windows by process identity (the child pid,
+its descendants, and a launch marker) with `app_id` as a fallback, rather than
+relying on launch order alone.
 
 ## Development
 

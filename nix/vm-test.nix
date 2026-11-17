@@ -97,8 +97,15 @@ pkgs.testers.runNixOSTest {
         snapshotIntervalSecs = 1;
         restoreOnStartup = false;
         applications = {
-          "com.test.nirivana-fixture" =
-            "${fixture}/bin/nirivana-fixture --count 3 --app-id com.test.nirivana-fixture";
+          "com.test.nirivana-fixture" = {
+            command = [
+              "${fixture}/bin/nirivana-fixture"
+              "--count"
+              "3"
+              "--app-id"
+              "com.test.nirivana-fixture"
+            ];
+          };
         };
       };
     };
@@ -121,8 +128,15 @@ pkgs.testers.runNixOSTest {
         snapshotIntervalSecs = 1;
         restoreOnStartup = true;
         applications = {
-          "com.test.nirivana-fixture" =
-            "${fixture}/bin/nirivana-fixture --count 3 --app-id com.test.nirivana-fixture";
+          "com.test.nirivana-fixture" = {
+            command = [
+              "${fixture}/bin/nirivana-fixture"
+              "--count"
+              "3"
+              "--app-id"
+              "com.test.nirivana-fixture"
+            ];
+          };
         };
       };
     };
@@ -152,8 +166,15 @@ pkgs.testers.runNixOSTest {
             snapshotIntervalSecs = 1;
             restoreOnStartup = false;
             applications = {
-              "com.test.nirivana-fixture" =
-                "${fixture}/bin/nirivana-fixture --count 3 --app-id com.test.nirivana-fixture";
+              "com.test.nirivana-fixture" = {
+                command = [
+                  "${fixture}/bin/nirivana-fixture"
+                  "--count"
+                  "3"
+                  "--app-id"
+                  "com.test.nirivana-fixture"
+                ];
+              };
             };
           };
         };

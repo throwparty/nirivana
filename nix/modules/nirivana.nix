@@ -22,10 +22,28 @@
 let
   cfg = config.services.nirivana;
   toml = pkgs.formats.toml { };
+  policyType = lib.types.enum [
+    "single"
+    "session"
+    "per-window"
+    "ignore"
+  ];
+  sizeType = lib.types.addCheck (lib.types.listOf lib.types.float) (size: builtins.length size == 2);
+  indexType = lib.types.addCheck lib.types.int (index: index >= 1 && index <= 255);
+  clean = attrs: lib.filterAttrs (_: value: value != null && value != { } && value != [ ]) attrs;
+  applications = lib.mapAttrs (_: app: clean app) cfg.applications;
+  presets = lib.mapAttrsToList (
+    name: preset:
+    clean {
+      inherit name;
+      inherit (preset) workspace output index;
+      windows = map (window: clean window) preset.windows;
+    }
+  ) cfg.presets;
   configFile = toml.generate "nirivana-config.toml" {
     snapshot_interval_secs = cfg.snapshotIntervalSecs;
     restore_timeout_secs = cfg.restoreTimeoutSecs;
-    applications = cfg.applications;
+    inherit applications presets;
   };
   unitDefs = {
     nirivana = {
@@ -81,9 +99,96 @@ in
       description = "How long restore waits for an application's recorded windows.";
     };
     applications = lib.mkOption {
-      type = lib.types.attrsOf lib.types.str;
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            command = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              description = "Command and argv, without shell interpretation.";
+            };
+            policy = lib.mkOption {
+              type = policyType;
+              default = "single";
+              description = "How restore handles this application's windows.";
+            };
+            cwd = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Working directory for launches.";
+            };
+            env = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = { };
+              description = "Extra environment variables for launches.";
+            };
+          };
+        }
+      );
       default = { };
-      description = "Per-app_id launch command overrides, taking precedence over inferred executables.";
+      description = "Per-app_id launch policy and command overrides, taking precedence over inferred executables.";
+    };
+    presets = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            workspace = lib.mkOption {
+              type = lib.types.str;
+              description = "Target Niri workspace name.";
+            };
+            output = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Output to place the workspace on.";
+            };
+            index = lib.mkOption {
+              type = lib.types.nullOr indexType;
+              default = null;
+              description = "1-based workspace position on its output.";
+            };
+            windows = lib.mkOption {
+              type = lib.types.listOf (
+                lib.types.submodule {
+                  options = {
+                    command = lib.mkOption {
+                      type = lib.types.listOf lib.types.str;
+                      description = "Command and argv, after {variable} substitution.";
+                    };
+                    app_id = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = "app_id for session detection and matching fallback.";
+                    };
+                    policy = lib.mkOption {
+                      type = policyType;
+                      default = "single";
+                      description = "Launch policy for this preset window.";
+                    };
+                    cwd = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = "Working directory, after {variable} substitution.";
+                    };
+                    env = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.str;
+                      default = { };
+                      description = "Environment variables, after {variable} substitution.";
+                    };
+                    size = lib.mkOption {
+                      type = lib.types.nullOr sizeType;
+                      default = null;
+                      description = "Window size as [width, height] fractions of the working area.";
+                    };
+                  };
+                }
+              );
+              default = [ ];
+              description = "Windows to open, in order.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = "Named workspace presets, keyed by preset name.";
     };
     restoreOnStartup = lib.mkOption {
       type = lib.types.bool;

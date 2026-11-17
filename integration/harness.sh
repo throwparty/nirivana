@@ -126,13 +126,26 @@ if [[ ! -x "$NIRIVANA_BIN" ]]; then
 fi
 
 # Restore config: route the fixture's app_id to a command that opens exactly
-# the recorded number of windows. restore spawns once and matches windows FIFO
-# by app_id, so without this override a multi-window instance would be
-# respawned as a single window.
+# the recorded number of windows. restore spawns once (policy "single") and
+# matches windows by process identity or app_id; without this override a
+# multi-window instance would be respawned with its inferred command only.
 mkdir -p "$CONFIG_HOME/nirivana"
-printf '[applications]\n"%s" = "%s --count %s --app-id %s"\nrestore_timeout_secs = "%s"\n' \
-    "$FIXTURE_APP_ID" "$FIXTURE_BIN" "$WINDOW_COUNT" "$FIXTURE_APP_ID" "$RESTORE_TIMEOUT" \
-    >"$CONFIG_HOME/nirivana/config.toml"
+cat >"$CONFIG_HOME/nirivana/config.toml" <<EOF
+restore_timeout_secs = $RESTORE_TIMEOUT
+
+[applications."$FIXTURE_APP_ID"]
+command = ["$FIXTURE_BIN", "--count", "$WINDOW_COUNT", "--app-id", "$FIXTURE_APP_ID"]
+
+[[presets]]
+name = "fixture-preset"
+workspace = "preset"
+
+[[presets.windows]]
+command = ["$FIXTURE_BIN", "--count", "1", "--app-id", "$FIXTURE_APP_ID"]
+
+[[presets.windows]]
+command = ["$FIXTURE_BIN", "--count", "1", "--app-id", "$FIXTURE_APP_ID"]
+EOF
 
 # --- Boot nested niri as a winit window --------------------------------------
 
@@ -190,7 +203,8 @@ nmsg() {
 }
 
 nirivana() {
-    NIRI_SOCKET="$NESTED_IPC" XDG_CONFIG_HOME="$CONFIG_HOME" "$NIRIVANA_BIN" "$@"
+    NIRI_SOCKET="$NESTED_IPC" WAYLAND_DISPLAY="$NESTED_WL" XDG_CONFIG_HOME="$CONFIG_HOME" \
+        "$NIRIVANA_BIN" "$@"
 }
 
 wait_for_window_count() {
@@ -330,5 +344,22 @@ while :; do
     fi
     sleep 0.2
 done
+
+# --- Apply a preset: new workspace, one launch per window --------------------
+
+echo "harness: applying fixture-preset"
+nirivana apply fixture-preset >"$STAGE_DIR/apply.log" 2>&1 ||
+    { cat "$STAGE_DIR/apply.log" >&2; fail "apply reported failure"; }
+wait_for_window_count $((WINDOW_COUNT + 2))
+
+preset_id="$(nmsg workspaces | jq -r '.[] | select(.name == "preset") | .id')"
+[[ -n "$preset_id" ]] || fail "preset workspace was not created"
+preset_windows="$(nmsg windows |
+    jq --arg id "$preset_id" '[.[] | select((.workspace_id | tostring) == $id)] | length')"
+[[ "$preset_windows" == 2 ]] ||
+    fail "expected 2 windows on the preset workspace, got $preset_windows"
+focused_name="$(nmsg workspaces | jq -r '.[] | select(.is_focused) | .name // ""')"
+[[ "$focused_name" == "preset" ]] ||
+    fail "preset workspace was not focused (got '$focused_name')"
 
 echo "harness: PASS"

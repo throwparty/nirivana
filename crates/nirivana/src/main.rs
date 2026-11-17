@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use nirivana_ipc::niri_ipc::{Action, Event, Output, Request, Response, WorkspaceReferenceArg};
 use nirivana_ipc::{IpcClient, PollEvent, SocketClient};
 use nirivana_model::Model;
+use signal_hook::consts::{SIGINT, SIGTERM};
 
 #[derive(Parser)]
 #[command(name = "nirivana", about = "Niri session management")]
@@ -41,6 +44,20 @@ enum Command {
         /// Snapshot input path (defaults to ~/.local/share/nirivana/session.json).
         #[arg(short, long)]
         input: Option<PathBuf>,
+        /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Apply a named workspace preset from the config.
+    Apply {
+        /// Preset name from `[[presets]]`.
+        preset: String,
+        /// Variable substitution, as KEY=VALUE. Repeat for multiple variables.
+        #[arg(long = "var", value_name = "KEY=VALUE")]
+        vars: Vec<String>,
+        /// Do not focus the preset workspace after applying it.
+        #[arg(long)]
+        no_focus: bool,
         /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
@@ -130,6 +147,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Infer => infer(),
         Command::Snapshot { output } => snapshot(output),
         Command::Restore { input, config } => restore(input, config),
+        Command::Apply {
+            preset,
+            vars,
+            no_focus,
+            config,
+        } => apply(preset, vars, no_focus, config),
         Command::Daemon { output, config } => daemon(output, config),
         Command::Test { target } => test(target),
     }
@@ -272,41 +295,105 @@ fn restore(
     let path = input.unwrap_or_else(nirivana_snapshot::default_path);
     let doc = nirivana_snapshot::load(&path)?;
 
-    let config =
-        nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
+    let config = nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
 
     let mut actions = SocketClient::connect()?;
     let mut events = SocketClient::connect()?;
+    let mut spawner = nirivana_restore::SystemSpawner;
+    let tree = nirivana_restore::ProcTree::new();
 
-    let report =
-        nirivana_restore::restore(&mut actions, &mut events, &doc, &config, executable_exists)?;
+    let report = nirivana_restore::restore(
+        &mut actions,
+        &mut events,
+        &doc,
+        &config,
+        executable_exists,
+        &mut spawner,
+        &tree,
+    )?;
     println!(
         "reconstructed {} workspace(s), handled {} application(s)",
         report.reconstructed_workspaces,
         report.launches.len()
     );
+    if !report.unmapped_workspaces.is_empty() {
+        println!(
+            "  unmapped workspaces: {}",
+            report.unmapped_workspaces.join(", ")
+        );
+    }
 
     for launch in &report.launches {
-        let app = launch.app_id.as_deref().unwrap_or("(no app_id)");
-        match &launch.outcome {
-            nirivana_restore::LaunchOutcome::Distributed(
-                nirivana_restore::DistributeOutcome::Distributed { placed, total },
-            ) => println!("  {app}: placed {placed}/{total} window(s)"),
-            nirivana_restore::LaunchOutcome::Distributed(
-                nirivana_restore::DistributeOutcome::StreamEnded { placed, total },
-            ) => println!("  {app}: event stream ended after {placed}/{total} window(s)"),
-            nirivana_restore::LaunchOutcome::Distributed(
-                nirivana_restore::DistributeOutcome::TimedOut { placed, total },
-            ) => {
-                println!("  {app}: timed out waiting for windows after {placed}/{total} window(s)")
-            }
-            nirivana_restore::LaunchOutcome::Skipped { reason } => {
-                println!("  {app}: skipped ({reason})")
-            }
-            nirivana_restore::LaunchOutcome::Failed { reason } => {
-                println!("  {app}: failed ({reason})")
-            }
+        print_launch_outcome(launch);
+    }
+    Ok(())
+}
+
+/// Print one launch outcome line.
+fn print_launch_outcome(launch: &nirivana_restore::LaunchReport) {
+    let app = launch.app_id.as_deref().unwrap_or("(no app_id)");
+    match &launch.outcome {
+        nirivana_restore::LaunchOutcome::Distributed(
+            nirivana_restore::DistributeOutcome::Distributed { placed, total },
+        ) => println!("  {app}: placed {placed}/{total} window(s)"),
+        nirivana_restore::LaunchOutcome::Distributed(
+            nirivana_restore::DistributeOutcome::StreamEnded { placed, total },
+        ) => println!("  {app}: event stream ended after {placed}/{total} window(s)"),
+        nirivana_restore::LaunchOutcome::Distributed(
+            nirivana_restore::DistributeOutcome::TimedOut { placed, total },
+        ) => println!("  {app}: timed out waiting for windows after {placed}/{total} window(s)"),
+        nirivana_restore::LaunchOutcome::Launched => println!("  {app}: launched"),
+        nirivana_restore::LaunchOutcome::Skipped { reason } => {
+            println!("  {app}: skipped ({reason})")
         }
+        nirivana_restore::LaunchOutcome::Failed { reason } => {
+            println!("  {app}: failed ({reason})")
+        }
+    }
+}
+
+/// Apply a named workspace preset.
+fn apply(
+    preset_name: String,
+    raw_vars: Vec<String>,
+    no_focus: bool,
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vars = HashMap::new();
+    for entry in raw_vars {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("--var expects KEY=VALUE, got {entry:?}").into());
+        };
+        if key.is_empty() {
+            return Err(format!("--var has an empty key: {entry:?}").into());
+        }
+        vars.insert(key.to_string(), value.to_string());
+    }
+
+    let config = nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
+    let mut actions = SocketClient::connect()?;
+    let mut events = SocketClient::connect()?;
+    let mut spawner = nirivana_restore::SystemSpawner;
+    let tree = nirivana_restore::ProcTree::new();
+
+    let report = nirivana_restore::apply_preset(
+        &mut actions,
+        &mut events,
+        &config,
+        &preset_name,
+        &vars,
+        !no_focus,
+        &mut spawner,
+        &tree,
+        &executable_exists,
+    )?;
+
+    println!(
+        "applied preset {} to workspace {}",
+        report.preset, report.workspace
+    );
+    for launch in &report.launches {
+        print_launch_outcome(launch);
     }
     Ok(())
 }
@@ -326,8 +413,7 @@ fn daemon(
     output: Option<PathBuf>,
     config_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let config =
-        nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
+    let config = nirivana_config::load(config_path.unwrap_or_else(nirivana_config::default_path))?;
     let interval = Duration::from_secs(config.snapshot_interval_secs);
     let path = output.unwrap_or_else(nirivana_snapshot::default_path);
 
@@ -336,31 +422,38 @@ fn daemon(
     let mut outputs = SocketClient::connect()?;
     let initial_outputs = fetch_outputs(&mut outputs)?;
 
+    let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
+    signal_hook::flag::register(SIGINT, Arc::clone(&stop))?;
+    let should_stop = move || stop.load(Ordering::Relaxed);
+
     let writes = run_capture_loop(
         initial_outputs,
         interval,
+        Duration::from_secs(1),
         &Instant::now,
+        &should_stop,
         &mut |timeout| events.poll_event(timeout).map_err(Into::into),
         &mut |model| flush_snapshot(&mut outputs, model, &path),
     )?;
-    println!("daemon: event stream ended after {writes} snapshot write(s)");
+    println!("daemon: stopped after {writes} snapshot write(s)");
     Ok(())
 }
 
 /// The daemon's core loop, parameterized over time, events, and the write sink
 /// so the write cadence is unit-testable against a scripted event source.
 ///
-/// Events fold into the model; when one changed it, a dirty flag is set. Walks
-/// the loop with timeouts sized to the interval since the previous interval
-/// boundary, and at each boundary writes the snapshot iff the model is dirty,
-/// then clears the flag. This bounds writes to at most once per interval, and
-/// nothing at all while the session is static. The event source's `Eof` (niri
-/// exited or the socket closed) flushes any pending change before ending the
-/// loop, so the last interval before logout is not lost.
+/// Events fold into the model; when one changed it, a dirty flag is set. The
+/// loop wakes at least every `tick` so a shutdown signal is noticed promptly,
+/// and writes the snapshot at most once per interval when the model is dirty.
+/// `Eof` and `stop` both flush any pending change before returning.
+#[allow(clippy::too_many_arguments)]
 fn run_capture_loop(
     initial_outputs: HashMap<String, Output>,
     interval: Duration,
+    tick: Duration,
     now: &dyn Fn() -> Instant,
+    stop: &dyn Fn() -> bool,
     next_event: &mut EventSourceFn<'_>,
     flush: &mut FlushFn<'_>,
 ) -> Result<usize, Box<dyn std::error::Error>> {
@@ -371,19 +464,31 @@ fn run_capture_loop(
     let mut writes = 0;
 
     loop {
+        if stop() {
+            if std::mem::take(&mut dirty) {
+                flush(&mut model)?;
+                writes += 1;
+            }
+            return Ok(writes);
+        }
+
         let remaining = interval.saturating_sub(now().duration_since(last_flush));
-        match next_event(remaining)? {
+        let wait = remaining.min(tick);
+        let at_boundary = wait == remaining;
+        match next_event(wait)? {
             PollEvent::Event(event) => {
                 if model.fold(event) {
                     dirty = true;
                 }
             }
             PollEvent::TimedOut => {
-                if std::mem::take(&mut dirty) {
-                    flush(&mut model)?;
-                    writes += 1;
+                if at_boundary {
+                    if std::mem::take(&mut dirty) {
+                        flush(&mut model)?;
+                        writes += 1;
+                    }
+                    last_flush = now();
                 }
-                last_flush = now();
             }
             PollEvent::Eof => {
                 if std::mem::take(&mut dirty) {
@@ -452,10 +557,15 @@ fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut actions = SocketClient::connect()?;
     let mut events = SocketClient::connect()?;
     events.subscribe()?;
+    let mut spawner = nirivana_restore::SystemSpawner;
+    let tree = nirivana_restore::ProcTree::new();
+    let mut seen = HashSet::new();
 
     let launch = nirivana_restore::Launch {
-        app_id: args.app_id,
+        app_id: Some(args.app_id),
         command,
+        cwd: None,
+        env: HashMap::new(),
         placements: vec![nirivana_restore::Placement {
             workspace: WorkspaceReferenceArg::Index(args.workspace_index),
             size: match (args.width_pct, args.height_pct) {
@@ -470,6 +580,9 @@ fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
         &mut events,
         &launch,
         std::time::Duration::from_secs(30),
+        &mut spawner,
+        &tree,
+        &mut seen,
     )? {
         nirivana_restore::DistributeOutcome::Distributed { placed, .. } => {
             println!(
@@ -529,7 +642,9 @@ mod tests {
         let writes = run_capture_loop(
             HashMap::new(),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             &Instant::now,
+            &|| false,
             &mut scripted(vec![
                 PollEvent::TimedOut,
                 PollEvent::TimedOut,
@@ -553,7 +668,9 @@ mod tests {
         let writes = run_capture_loop(
             HashMap::new(),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             &Instant::now,
+            &|| false,
             &mut scripted(vec![
                 PollEvent::Event(window_opened_or_changed(window(
                     1,
@@ -593,7 +710,9 @@ mod tests {
         let writes = run_capture_loop(
             HashMap::new(),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             &Instant::now,
+            &|| false,
             &mut scripted(vec![
                 PollEvent::Event(window_opened_or_changed(window(
                     1,
@@ -615,11 +734,59 @@ mod tests {
     }
 
     #[test]
+    fn stop_signal_flushes_a_pending_change() {
+        let stopped = std::cell::Cell::new(false);
+        let mut written = 0;
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            &Instant::now,
+            &|| stopped.get(),
+            &mut |_timeout| {
+                stopped.set(true);
+                Ok(PollEvent::Event(window_opened_or_changed(window(
+                    1,
+                    "ghostty",
+                    Some(10),
+                    Some(1),
+                ))))
+            },
+            &mut |_model| {
+                written += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(writes, 1);
+        assert_eq!(written, 1, "the pending change is written before exit");
+    }
+
+    #[test]
+    fn stop_signal_without_changes_writes_nothing() {
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            &Instant::now,
+            &|| true,
+            &mut |_timeout| panic!("no event should be polled after a stop"),
+            &mut |_model| panic!("no flush expected without a change"),
+        )
+        .unwrap();
+
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
     fn cadence_burst_in_one_interval_writes_once() {
         let writes = run_capture_loop(
             HashMap::new(),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             &Instant::now,
+            &|| false,
             &mut scripted(vec![
                 PollEvent::Event(window_opened_or_changed(window(
                     1,
@@ -670,7 +837,9 @@ mod tests {
         let writes = run_capture_loop(
             HashMap::new(),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             &Instant::now,
+            &|| false,
             &mut next_event,
             &mut |_model| Ok(()),
         )

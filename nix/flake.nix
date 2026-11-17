@@ -102,7 +102,7 @@
                 pkgs.makeWrapper
                 pkgs.pkg-config
               ];
-              cargoHash = "sha256-wIkBzGM+psHSPvkzXdczbduhX+Ap4CMPVjKMSgiho0o=";
+              cargoHash = "sha256-vKwGv3pdOgvJmAnq7aQU0wu/+vOL5zMh4qTUVOEeAj0=";
 
               meta = {
                 description = "Session save and restore for Niri";

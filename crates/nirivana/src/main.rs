@@ -355,7 +355,8 @@ fn daemon(
 /// boundary, and at each boundary writes the snapshot iff the model is dirty,
 /// then clears the flag. This bounds writes to at most once per interval, and
 /// nothing at all while the session is static. The event source's `Eof` (niri
-/// exited or the socket closed) ends the loop.
+/// exited or the socket closed) flushes any pending change before ending the
+/// loop, so the last interval before logout is not lost.
 fn run_capture_loop(
     initial_outputs: HashMap<String, Output>,
     interval: Duration,
@@ -384,7 +385,13 @@ fn run_capture_loop(
                 }
                 last_flush = now();
             }
-            PollEvent::Eof => return Ok(writes),
+            PollEvent::Eof => {
+                if std::mem::take(&mut dirty) {
+                    flush(&mut model)?;
+                    writes += 1;
+                }
+                return Ok(writes);
+            }
         }
     }
 }
@@ -578,6 +585,33 @@ mod tests {
         // burst inside one interval still yields at most one write.
         assert_eq!(writes, 2);
         assert_eq!(written, 2);
+    }
+
+    #[test]
+    fn cadence_flushes_a_pending_change_on_eof() {
+        let mut written = 0;
+        let writes = run_capture_loop(
+            HashMap::new(),
+            Duration::from_secs(60),
+            &Instant::now,
+            &mut scripted(vec![
+                PollEvent::Event(window_opened_or_changed(window(
+                    1,
+                    "ghostty",
+                    Some(10),
+                    Some(1),
+                ))),
+                PollEvent::Eof,
+            ]),
+            &mut |_model| {
+                written += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(writes, 1);
+        assert_eq!(written, 1, "the pending change is written before exit");
     }
 
     #[test]

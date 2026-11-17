@@ -103,12 +103,19 @@ impl IpcClient for SocketClient {
         if !self.subscribed {
             return Err(Error::Socket("not subscribed to the event stream".into()));
         }
+        if timeout.is_zero() {
+            return Ok(PollEvent::TimedOut);
+        }
 
         let deadline = Instant::now() + timeout;
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(PollEvent::TimedOut);
+            }
             self.reader
                 .get_mut()
-                .set_read_timeout(Some(timeout))
+                .set_read_timeout(Some(remaining))
                 .map_err(Error::Io)?;
             let mut buf = String::new();
             match self.reader.read_line(&mut buf) {
@@ -131,6 +138,17 @@ impl IpcClient for SocketClient {
                 }
                 Err(e) => return Err(Error::Io(e)),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+impl SocketClient {
+    /// A subscribed client over an already-open stream.
+    fn from_stream(stream: UnixStream) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            subscribed: true,
         }
     }
 }
@@ -226,6 +244,33 @@ mod tests {
                 name: Some(name), ..
             } => assert_eq!(name, "WindowClosed"),
             other => panic!("expected a named unsupported event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_timeout_is_an_immediate_timeout() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut client = SocketClient::from_stream(client);
+
+        assert!(matches!(
+            client.poll_event(Duration::ZERO).unwrap(),
+            PollEvent::TimedOut
+        ));
+    }
+
+    #[test]
+    fn poll_reads_an_event_line() {
+        use std::io::Write;
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .write_all(b"{\"WindowClosed\":{\"id\":7}}\n")
+            .unwrap();
+        let mut client = SocketClient::from_stream(client);
+
+        match client.poll_event(Duration::from_secs(1)).unwrap() {
+            PollEvent::Event(Event::WindowClosed { id }) => assert_eq!(id, 7),
+            other => panic!("expected a WindowClosed event, got {other:?}"),
         }
     }
 }

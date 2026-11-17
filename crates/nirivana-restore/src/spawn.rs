@@ -70,10 +70,14 @@ impl Spawner for SystemSpawner {
         let child = command.spawn().map_err(|e| {
             Error::Launch(format!("could not launch {}: {e}", spec.command.join(" ")))
         })?;
-        Ok(LaunchId {
-            pid: child.id(),
-            marker,
-        })
+        let pid = child.id();
+        // Reap the child when it exits; otherwise the daemon accumulates
+        // zombies for every application it launches over a session.
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        Ok(LaunchId { pid, marker })
     }
 }
 

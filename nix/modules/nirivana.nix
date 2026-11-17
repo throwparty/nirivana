@@ -31,6 +31,22 @@ let
   sizeType = lib.types.addCheck (lib.types.listOf lib.types.float) (size: builtins.length size == 2);
   indexType = lib.types.addCheck lib.types.int (index: index >= 1 && index <= 255);
   clean = attrs: lib.filterAttrs (_: value: value != null && value != { } && value != [ ]) attrs;
+  restoreSessionMarker = pkgs.writeShellScript "nirivana-restore-session" ''
+    set -eu
+    runtime="''${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}"
+    socket="''${NIRI_SOCKET:-}"
+    if [ -n "$socket" ] && [ -e "$socket" ]; then
+      key="$(${pkgs.coreutils}/bin/stat -c %i "$socket")"
+    else
+      key="unknown"
+    fi
+    marker="$runtime/nirivana-restore-$key.started"
+    case "''${1:-mark}" in
+      check) [ ! -e "$marker" ] ;;
+      mark) : > "$marker" ;;
+      *) exit 2 ;;
+    esac
+  '';
   applications = lib.mapAttrs (_: app: clean app) cfg.applications;
   presets = lib.mapAttrsToList (
     name: preset:
@@ -73,9 +89,16 @@ let
         ];
         # Skipped cleanly on first boot, when no snapshot exists yet (EC-001).
         ConditionPathExists = "%h/.local/share/nirivana/session.json";
+        # Only one restore per Niri session. The marker is keyed by the NIRI
+        # socket inode and lives in the per-login runtime directory, so a Niri
+        # restart gets a fresh marker while a Home Manager activation,
+        # daemon-reload, or manual restart does not replay the restore. Remove
+        # /run/user/$UID/nirivana-restore-*.started to force a retry.
+        ExecCondition = "${restoreSessionMarker} check";
       };
       serviceConfig = {
         Type = "oneshot";
+        ExecStartPre = "${restoreSessionMarker} mark";
         ExecStart = "${cfg.package}/bin/nirivana restore";
       };
     };

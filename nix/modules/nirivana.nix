@@ -89,15 +89,17 @@ let
         ];
         # Skipped cleanly on first boot, when no snapshot exists yet (EC-001).
         ConditionPathExists = "%h/.local/share/nirivana/session.json";
+      };
+      serviceConfig = {
+        Type = "oneshot";
         # Only one restore per Niri session. The marker is keyed by the NIRI
         # socket inode and lives in the per-login runtime directory, so a Niri
         # restart gets a fresh marker while a Home Manager activation,
         # daemon-reload, or manual restart does not replay the restore. Remove
         # /run/user/$UID/nirivana-restore-*.started to force a retry.
+        #
+        # ExecCondition belongs in [Service]; systemd ignores it in [Unit].
         ExecCondition = "${restoreSessionMarker} check";
-      };
-      serviceConfig = {
-        Type = "oneshot";
         ExecStartPre = "${restoreSessionMarker} mark";
         ExecStart = "${cfg.package}/bin/nirivana restore";
       };

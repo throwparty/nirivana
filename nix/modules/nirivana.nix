@@ -128,8 +128,14 @@ in
         lib.types.submodule {
           options = {
             command = lib.mkOption {
-              type = lib.types.listOf lib.types.str;
-              description = "Command and argv, without shell interpretation.";
+              type = lib.types.nullOr (lib.types.listOf lib.types.str);
+              default = null;
+              description = ''
+                Command and argv, without shell interpretation. When null,
+                restore falls back to the executable inferred from the
+                recorded process, so a policy can be set without naming a
+                command.
+              '';
             };
             policy = lib.mkOption {
               type = policyType;

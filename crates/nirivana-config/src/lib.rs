@@ -37,8 +37,10 @@ pub enum Policy {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApplicationConfig {
     /// The command, as an argv array. No shell interpretation or whitespace
-    /// splitting is performed.
-    pub command: Vec<String>,
+    /// splitting is performed. Optional: when omitted, restore falls back to
+    /// the executable inferred from the recorded process.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
     /// How restore handles this application's windows.
     #[serde(default)]
     pub policy: Policy,
@@ -297,7 +299,10 @@ FOO = "bar"
         .unwrap();
 
         let app = config.application("com.mitchellh.ghostty").unwrap();
-        assert_eq!(app.command, ["ghostty", "--working-directory", "/tmp"]);
+        assert_eq!(
+            app.command.clone().unwrap(),
+            ["ghostty", "--working-directory", "/tmp"]
+        );
         assert_eq!(app.policy, Policy::PerWindow);
         assert_eq!(app.cwd.as_deref(), Some("/home/user"));
         assert_eq!(app.env["FOO"], "bar");
@@ -316,6 +321,19 @@ FOO = "bar"
             config.application("ghostty").unwrap().policy,
             Policy::Single
         );
+    }
+
+    #[test]
+    fn application_command_is_optional() {
+        let config = load_str(
+            "policy-only",
+            "[applications.ghostty]\npolicy = \"per-window\"\n",
+        )
+        .unwrap();
+
+        let app = config.application("ghostty").unwrap();
+        assert_eq!(app.command, None);
+        assert_eq!(app.policy, Policy::PerWindow);
     }
 
     #[test]
@@ -424,7 +442,12 @@ app_id = "firefox"
         .unwrap();
 
         assert_eq!(
-            config.application("gateway").unwrap().command,
+            config
+                .application("gateway")
+                .unwrap()
+                .command
+                .clone()
+                .unwrap(),
             ["gateway", "-x"]
         );
     }

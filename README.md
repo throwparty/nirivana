@@ -84,8 +84,10 @@ policy = "session"
 ```
 
 - `[applications.<app_id>]` — `command` is an argv array; no shell
-  interpretation or whitespace splitting is performed. `cwd` and `env` set the
-  launch directory and environment. `policy` defaults to `single`:
+  interpretation or whitespace splitting is performed. It is optional: omit it
+  to keep the inferred executable and only set a policy or launch environment.
+  `cwd` and `env` set the launch directory and environment. `policy` defaults
+  to `single`:
 
   - `single` — launch once and place every recorded window (the default).
   - `session` — skip the launch when a window with this `app_id` is already
@@ -117,6 +119,11 @@ executable no longer exists (e.g. a /nix/store path gone after an upgrade) are
 skipped, and those that time out waiting for windows are reported and left
 behind. The summary covers every application: placed windows, timeouts, skips,
 failures, and workspaces that could not be matched or created.
+
+Flatpak applications record their sandbox executable (for example
+`/app/lib/thunderbird/thunderbird-bin`), which does not exist on the host, so
+give them an explicit command such as `command = ["flatpak", "run",
+"org.mozilla.thunderbird"]`.
 
 Launches are correlated with their windows by process identity (the child pid,
 its descendants, and a launch marker) with `app_id` as a fallback, rather than

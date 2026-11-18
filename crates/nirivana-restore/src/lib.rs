@@ -634,7 +634,7 @@ pub fn restore<E: Fn(&str) -> bool>(
         let app_config = app.app_id.as_deref().and_then(|id| config.application(id));
         let policy = app_config.map(|app| app.policy).unwrap_or(Policy::Single);
         let command = app_config
-            .map(|app| app.command.clone())
+            .and_then(|app| app.command.clone())
             .or_else(|| app.launch_command.as_ref().map(|exe| vec![exe.clone()]));
         let display_command = command.as_ref().map(|command| command.join(" "));
         let cwd = app_config
@@ -1815,7 +1815,9 @@ mod tests {
                     (
                         key.to_string(),
                         nirivana_config::ApplicationConfig {
-                            command: command.iter().map(|arg| arg.to_string()).collect(),
+                            command: Some(
+                                command.iter().map(|arg| arg.to_string()).collect(),
+                            ),
                             policy: Policy::Single,
                             cwd: None,
                             env: HashMap::new(),
@@ -1834,7 +1836,7 @@ mod tests {
         config.applications.insert(
             app_id.to_string(),
             ApplicationConfig {
-                command: command.iter().map(|arg| arg.to_string()).collect(),
+                command: Some(command.iter().map(|arg| arg.to_string()).collect()),
                 policy,
                 cwd: None,
                 env: HashMap::new(),
@@ -2101,7 +2103,11 @@ mod tests {
         config.applications.insert(
             "ghostty".into(),
             ApplicationConfig {
-                command: vec!["ghostty".into(), "--config".into(), "/tmp/ghostty".into()],
+                command: Some(vec![
+                    "ghostty".into(),
+                    "--config".into(),
+                    "/tmp/ghostty".into(),
+                ]),
                 policy: Policy::Single,
                 cwd: Some("/tmp".into()),
                 env: HashMap::from([("FOO".into(), "bar".into())]),

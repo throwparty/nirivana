@@ -28,11 +28,11 @@ pub struct ApplyReport {
 
 /// Apply `preset_name` to its workspace.
 ///
-/// The workspace is created by name if it does not exist, moved to the
-/// configured output, and positioned at `index` when given. Each preset window
-/// is launched once; `session` windows are skipped if the app is already
-/// running, and `ignore` windows are skipped. `focus` focuses the target
-/// workspace after all windows have been launched.
+/// Create the workspace by name if it does not exist. Move it to the configured
+/// output and position it at `index` when given. Launch each preset window once.
+/// Skip `session` windows when the app is already running, and always skip
+/// `ignore` windows. When `focus` is true, focus the target workspace after all
+/// launch attempts finish.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_preset(
     actions: &mut impl IpcClient,
@@ -48,9 +48,9 @@ pub fn apply_preset(
     let preset = config.preset(preset_name).ok_or_else(|| {
         let names: Vec<&str> = config.preset_names().collect();
         Error::Launch(format!(
-            "unknown preset {preset_name:?}; configured presets: {}",
+            "unknown preset {preset_name:?}. Configured presets: {}",
             if names.is_empty() {
-                "(none)".to_string()
+                "none".to_string()
             } else {
                 names.join(", ")
             }
@@ -298,7 +298,7 @@ fn ensure_workspace(
         .iter()
         .find(|workspace| workspace.name.as_deref() == Some(name))
         .map(|workspace| workspace.id)
-        .ok_or_else(|| Error::Launch(format!("workspace {name:?} was not created")))?;
+        .ok_or_else(|| Error::Launch(format!("failed to create workspace {name:?}")))?;
 
     if let Some(index) = index {
         if let Some(workspace) = live.iter().find(|workspace| workspace.id == id) {
@@ -559,7 +559,67 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(err, Error::Launch(message) if message.contains("unknown preset")));
+        assert_eq!(
+            err.to_string(),
+            "unknown preset \"missing\". Configured presets: none"
+        );
+    }
+
+    #[test]
+    fn unknown_preset_error_lists_configured_names() {
+        let mut actions = MockIpc::new();
+        let mut events = MockIpc::new();
+        let mut spawner = FakeSpawner::default();
+        let tree = PidTree(HashSet::new());
+        let mut config = config_with_preset(Preset {
+            name: "project".into(),
+            workspace: "project".into(),
+            output: None,
+            index: None,
+            windows: vec![],
+        });
+        config.presets.push(Preset {
+            name: "docs".into(),
+            workspace: "docs".into(),
+            output: None,
+            index: None,
+            windows: vec![],
+        });
+
+        let err = apply_preset(
+            &mut actions,
+            &mut events,
+            &config,
+            "missing",
+            &HashMap::new(),
+            true,
+            &mut spawner,
+            &tree,
+            &|_| true,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "unknown preset \"missing\". Configured presets: project, docs"
+        );
+    }
+
+    #[test]
+    fn missing_workspace_after_rename_is_an_error() {
+        let mut actions = MockIpc::new();
+        actions.reply(Response::Workspaces(vec![workspace(
+            100,
+            1,
+            None::<String>,
+            "eDP-1",
+        )]));
+        actions.reply(Response::Handled);
+        actions.reply(Response::Workspaces(vec![]));
+
+        let err = ensure_workspace(&mut actions, "project", None, None).unwrap_err();
+
+        assert_eq!(err.to_string(), "failed to create workspace \"project\"");
     }
 
     #[test]

@@ -9,16 +9,16 @@ use nirivana_ipc::{Error, IpcClient, PollEvent};
 
 /// A scripted [`IpcClient`] for unit tests.
 ///
-/// Every request is recorded so tests can assert on the actions issued.
-/// Replies are popped from a scripted queue (defaulting to `Response::Handled`);
-/// events are popped from a scripted queue and `None` once exhausted.
+/// Record every request so tests can assert the issued actions. Pop replies
+/// from a scripted queue and default to `Response::Handled`. Pop events from a
+/// second queue and return `None` after it is empty.
 pub struct MockIpc {
     requests: Vec<Request>,
     replies: VecDeque<Result<Response, Error>>,
     events: VecDeque<Result<Event, Error>>,
     subscribed: bool,
-    /// When drained, `poll_event` reports `TimedOut` instead of `Eof`,
-    /// simulating a live stream that has simply gone quiet (timeout tests).
+    /// Report `TimedOut` instead of `Eof` after the event queue drains. Timeout
+    /// tests use this to simulate a quiet stream that remains open.
     stays_open: bool,
 }
 
@@ -47,22 +47,22 @@ impl MockIpc {
         self.stays_open = true;
     }
 
-    /// Append a scripted reply, served to the next [`Self::request`] call.
+    /// Queue a reply for the next [`Self::request`] call.
     pub fn push_reply(&mut self, reply: Result<Response, Error>) {
         self.replies.push_back(reply);
     }
 
-    /// Append a scripted successful reply.
+    /// Queue a successful reply.
     pub fn reply(&mut self, response: Response) {
         self.push_reply(Ok(response));
     }
 
-    /// Append a scripted event, served to the next [`IpcClient::next_event`] call.
+    /// Queue an event for the next [`IpcClient::next_event`] call.
     pub fn push_event(&mut self, event: Result<Event, Error>) {
         self.events.push_back(event);
     }
 
-    /// Append a scripted successful event.
+    /// Queue a successful event.
     pub fn event(&mut self, event: Event) {
         self.push_event(Ok(event));
     }

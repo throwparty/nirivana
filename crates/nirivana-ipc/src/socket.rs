@@ -1,7 +1,7 @@
-//! Real [`IpcClient`] backed by a live niri socket.
+//! Implement [`IpcClient`] over a Niri socket.
 //!
-//! A connection starts in request mode and, after [`IpcClient::subscribe`], is
-//! dedicated to reading events (niri stops reading further requests on it).
+//! A connection starts in request mode. After [`IpcClient::subscribe`], the
+//! connection only reads events because Niri stops reading requests on it.
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -16,10 +16,11 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::{IpcClient, PollEvent};
 
-/// Name of the environment variable containing the niri IPC socket path.
+/// This constant names the environment variable that contains the Niri IPC
+/// socket path.
 pub const SOCKET_PATH_ENV: &str = "NIRI_SOCKET";
 
-/// A client connected to a live niri compositor over `$NIRI_SOCKET`.
+/// Connect to a running Niri compositor over `$NIRI_SOCKET`.
 pub struct SocketClient {
     reader: BufReader<UnixStream>,
     subscribed: bool,
@@ -160,7 +161,7 @@ enum Decoded {
     Event(Event),
     /// A valid JSON line that this client cannot decode into a known event.
     Unsupported {
-        /// The event name (the single top-level key), when one was present.
+        /// Store the single top-level key as the event name when present.
         name: Option<String>,
         /// The decode error.
         reason: String,

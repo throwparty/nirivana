@@ -1,7 +1,7 @@
-//! Pure in-memory session model.
+//! Store session state in memory.
 //!
-//! Holds outputs, workspaces, and windows derived from the niri event stream.
-//! No IO; fully unit-testable (FR-001, FR-002, NFR-001).
+//! Derive outputs, workspaces, and windows from the Niri event stream without
+//! performing I/O. See FR-001, FR-002, and NFR-001.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,17 +21,17 @@ impl Model {
         Self::default()
     }
 
-    /// Seed the known outputs (e.g. from a one-time `Request::Outputs`).
+    /// Seed known outputs from a request such as `Request::Outputs`.
     ///
-    /// niri has no outputs event, so outputs are only ever refreshed on demand.
+    /// Niri has no outputs event, so the model refreshes outputs only on demand.
     pub fn set_outputs(&mut self, outputs: HashMap<String, Output>) {
         self.outputs = outputs;
     }
 
     /// Apply one event and report whether the model changed.
     ///
-    /// Events that do not affect session state (keyboard layouts, overview,
-    /// config, casts, screenshots) return `false`.
+    /// Return `false` for events that do not affect session state, including
+    /// keyboard layouts, overview, config, casts, and screenshots.
     pub fn fold(&mut self, event: Event) -> bool {
         match event {
             Event::WorkspacesChanged { workspaces } => {
@@ -185,9 +185,9 @@ impl Model {
         &self.windows
     }
 
-    /// Output names referenced by workspaces but absent from [`Self::outputs`].
+    /// Return output names that workspaces reference but [`Self::outputs`] lacks.
     ///
-    /// The caller should issue a fresh `Request::Outputs` for these.
+    /// The caller should request fresh outputs for these names.
     pub fn unknown_outputs(&self) -> HashSet<String> {
         self.workspaces
             .values()
@@ -198,7 +198,7 @@ impl Model {
 
     /// Group window ids by pid.
     ///
-    /// Windows without a pid are excluded (EC-001).
+    /// Exclude windows without a pid. See EC-001.
     pub fn pid_groups(&self) -> HashMap<i32, Vec<u64>> {
         let mut groups: HashMap<i32, Vec<u64>> = HashMap::new();
         for win in self.windows.values() {
@@ -213,7 +213,7 @@ impl Model {
     }
 }
 
-/// `Window` lacks `PartialEq`; compare by serialized form.
+/// Compare windows by serialized form because `Window` lacks `PartialEq`.
 fn windows_equal(a: &Window, b: &Window) -> bool {
     let Ok(a) = serde_json::to_value(a) else {
         return false;

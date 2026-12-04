@@ -1,21 +1,21 @@
-//! Restore pipeline primitives.
+//! Restore workspaces and applications from snapshots.
 //!
-//! A [`Launch`] is one application command plus the recorded placements of its
-//! windows, in capture order. [`spawn_and_distribute`] spawns the command once
-//! and matches appearing windows by process identity or app_id (FR-006,
-//! T-009): the first matching window takes the first recorded placement, the
-//! second takes the second, and so on. Each window is moved with `focus: false`
-//! and sized as a proportion of the working area.
+//! A [`Launch`] stores one application command and its recorded window
+//! placements in capture order. [`spawn_and_distribute`] spawns the command once
+//! and matches new windows by process identity or app_id. See FR-006 and T-009.
+//! The first matching window takes the first recorded placement, the second
+//! takes the second, and so on. Move each window with `focus: false` and size it
+//! as a proportion of the working area.
 //!
-//! [`reconstruct_workspaces`] reconciles the current session's workspaces to a
-//! recorded (output, position, name) layout before any application launches
-//! (T-010). Recorded ids are ephemeral, so workspaces are matched by name or
-//! relative position; missing named workspaces are created and mapped
-//! workspaces are moved to their recorded output and position.
+//! [`reconstruct_workspaces`] reconciles current workspaces with the recorded
+//! output, position, and name before launching applications. See T-010. Recorded
+//! ids are ephemeral, so match workspaces by name or relative position. Create
+//! missing named workspaces and move mapped workspaces to their recorded output
+//! and position.
 //!
-//! [`restore`] runs the full pipeline over a [`SnapshotDocument`]: reconstruct
-//! workspaces, then launch each recorded application according to its policy
-//! and distribute its windows (T-011).
+//! [`restore`] reconstructs workspaces from a [`SnapshotDocument`], then launches
+//! each recorded application according to its policy and distributes its
+//! windows. See T-011.
 
 pub mod error;
 pub mod preset;
@@ -38,87 +38,84 @@ use nirivana_ipc::niri_ipc::{
 use nirivana_ipc::{IpcClient, PollEvent};
 use nirivana_snapshot::SnapshotDocument;
 
-/// A workspace's recorded (output, index, name) position.
+/// Store a workspace's recorded output, index, and name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedWorkspace {
-    /// Stable workspace id (matches the live [`Workspace::id`] it came from).
+    /// Store the stable workspace id from the captured [`Workspace::id`].
     pub id: u64,
-    /// Per-output workspace index.
+    /// Store the workspace index within its output.
     pub index: u8,
-    /// Optional name to apply.
+    /// Store the optional workspace name.
     pub name: Option<String>,
-    /// Output the workspace belongs on.
+    /// Store the workspace's output.
     pub output: String,
 }
 
-/// The recorded placement of one window: its target workspace and size.
+/// Store one window's target workspace and size.
 #[derive(Debug, Clone)]
 pub struct Placement {
-    /// Target existing workspace to move the window to.
+    /// Identify the existing target workspace.
     pub workspace: WorkspaceReferenceArg,
-    /// Recorded window size as a fraction of the working area.
+    /// Store the recorded window size as a fraction of the working area.
     ///
-    /// Proportions (not pixels) so a layout stays faithful when an output
-    /// moves, or the resolution or pixel density changes. Applied via
-    /// [`SizeChange::SetProportion`]. Pixel-exact sizing is out of scope in v1
-    /// (spec non-goal).
+    /// Proportions preserve the layout when an output moves or its resolution
+    /// or pixel density changes. Apply them with [`SizeChange::SetProportion`].
+    /// Version 1 does not support pixel-exact sizing.
     pub size: Option<(f64, f64)>,
 }
 
-/// One application launch: the command and its windows' placements in order.
+/// Store one application command and its window placements in capture order.
 #[derive(Debug, Clone)]
 pub struct Launch {
-    /// The app_id used as a matching fallback (for singleton/wrapper apps).
+    /// Supply an app_id fallback for singleton and wrapper applications.
     pub app_id: Option<String>,
-    /// Command to spawn, as argv.
+    /// Store the command as argv.
     pub command: Vec<String>,
-    /// Working directory for the launch.
+    /// Set the working directory for the launch.
     pub cwd: Option<PathBuf>,
-    /// Extra environment variables for the launch.
+    /// Add environment variables to the launch.
     pub env: HashMap<String, String>,
-    /// One placement per window, in capture order.
+    /// Store one placement per window in capture order.
     pub placements: Vec<Placement>,
 }
 
-/// Outcome of distributing a launch's windows.
+/// Report the outcome of distributing a launch's windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistributeOutcome {
-    /// Every recorded placement got a window.
+    /// Every recorded placement received a window.
     Distributed {
-        /// Number of windows placed.
+        /// Count the placed windows.
         placed: usize,
-        /// Number of recorded placements.
+        /// Count the recorded placements.
         total: usize,
     },
-    /// The event stream ended before all placements were filled.
+    /// The event stream ended before every placement received a window.
     StreamEnded {
-        /// Number of windows placed before the stream ended.
+        /// Count the windows placed before the stream ended.
         placed: usize,
-        /// Number of recorded placements.
+        /// Count the recorded placements.
         total: usize,
     },
-    /// The per-application placement timeout elapsed before all placements
-    /// were filled (FR-009, EC-005).
+    /// The per-launch deadline passed before every placement received a window.
+    /// See FR-009 and EC-005.
     TimedOut {
-        /// Number of windows placed before the deadline.
+        /// Count the windows placed before the deadline.
         placed: usize,
-        /// Number of recorded placements.
+        /// Count the recorded placements.
         total: usize,
     },
 }
 
 /// Spawn `launch.command` once and distribute its windows to the recorded
-/// placements, waiting at most `timeout` for each placement's window
-/// (per-application placement timeout, FR-009). Any window that appears after
-/// the deadline is left for the outermost guard.
+/// placements. Wait at most `timeout` for all windows. See FR-009. Leave any
+/// window that appears after the deadline for the outermost guard.
 ///
-/// A window is matched by the launched process (pid, descendant pid, or launch
-/// marker), then by app_id as a fallback for singleton/wrapper applications.
-/// `seen` is shared across launches so a window that already consumed a
-/// placement is not matched again. `actions` stays in request mode for the
-/// move/size requests; `events` is a second connection dedicated to the event
-/// stream. The focused workspace never changes because every move is issued
-/// with `focus: false`.
+/// Match a window by the launched pid, a descendant pid, or the launch marker.
+/// Fall back to app_id for singleton and wrapper applications. Share `seen`
+/// across launches so a window cannot consume multiple placements. Keep
+/// `actions` in request mode for move and size requests. Use `events` as a
+/// second connection for the event stream. Every move sets `focus: false`, so
+/// placement does not change the focused workspace.
 pub fn spawn_and_distribute(
     actions: &mut impl IpcClient,
     events: &mut impl IpcClient,
@@ -143,11 +140,10 @@ pub fn spawn_and_distribute(
             return Ok(DistributeOutcome::TimedOut { placed, total });
         }
         match events.poll_event(remaining)? {
-            // niri re-emits WindowOpenedOrChanged for the same window whenever
-            // it changes (title, size, workspace...), including in response to
-            // our own place() actions. Only the first sighting of a window is
-            // a new placement; later sightings of the same id are skipped so
-            // they do not consume further placements.
+            // Niri re-emits WindowOpenedOrChanged when a window's title, size,
+            // or workspace changes, including after our own place actions. Only
+            // the first sighting consumes a placement. Skip later sightings of
+            // the same id.
             PollEvent::Event(Event::WindowOpenedOrChanged { window })
                 if !seen.contains(&window.id)
                     && window_matches(launch, &launch_id, tree, &window) =>
@@ -167,7 +163,7 @@ pub fn spawn_and_distribute(
     Ok(DistributeOutcome::Distributed { placed, total })
 }
 
-/// Whether an appearing window belongs to this launch.
+/// Return whether a new window belongs to this launch.
 fn window_matches(
     launch: &Launch,
     launch_id: &LaunchId,
@@ -183,7 +179,7 @@ fn window_matches(
         .is_some_and(|app_id| window.app_id.as_deref() == Some(app_id))
 }
 
-/// Move a window to its placement's workspace (focus: false) and size it.
+/// Move a window to its placement's workspace without focusing it, then size it.
 fn place(
     actions: &mut impl IpcClient,
     window: &niri_ipc::Window,
@@ -196,8 +192,8 @@ fn place(
     }))?;
 
     if let Some((width, height)) = placement.size {
-        // niri's SetProportion takes a percentage (50.0 = 50%), while the
-        // placement stores a fraction of the working area; convert.
+        // Niri's SetProportion takes a percentage, so 50.0 means 50%. Convert
+        // the placement's fraction of the working area to that unit.
         actions.request(Request::Action(Action::SetWindowWidth {
             id: Some(window.id),
             change: SizeChange::SetProportion(width * 100.0),
@@ -230,20 +226,17 @@ impl WorkspaceMapping {
     }
 }
 
-/// Reconcile the live workspaces to a recorded layout (FR-006, T-010). Call
-/// before launching any application.
+/// Reconcile live workspaces with a recorded layout before launching any
+/// application. See FR-006 and T-010.
 ///
-/// Workspace ids are ephemeral: they are allocated per compositor run and are
-/// not stable across a restart (niri's IPC documentation explicitly says not
-/// to rely on them). Recorded workspaces are therefore matched by name when
-/// named, and otherwise by their ordinal position on the output. Missing named
-/// workspaces are created on their recorded output, mapped workspaces are
-/// moved there if necessary, and mapped workspaces are reordered to the
-/// recorded positions. Live workspaces with no recorded counterpart are left
-/// untouched (idempotent restore, EC-008).
+/// Niri allocates workspace ids for each compositor run, so ids do not survive
+/// a restart. Match named workspaces by name and unnamed workspaces by ordinal
+/// position on the output. Create missing named workspaces on their recorded
+/// output. Move and reorder mapped workspaces to their recorded positions.
+/// Leave live workspaces without a recorded counterpart untouched. See EC-008.
 ///
-/// Returns the recorded id to live id mapping and the number of actions
-/// issued; responses are not inspected, matching [`place`].
+/// Return the mapping from recorded ids to live ids and the number of issued
+/// actions. Do not inspect action responses, consistent with `place`.
 pub fn reconstruct_workspaces(
     actions: &mut impl IpcClient,
     recorded: &[RecordedWorkspace],
@@ -251,8 +244,8 @@ pub fn reconstruct_workspaces(
 ) -> Result<WorkspaceMapping, Error> {
     let mut state = live.to_vec();
     let mut actions_issued = 0;
-    // Named mappings are enough to decide which workspaces to create; leave
-    // unnamed slots unclaimed so a trailing empty can be renamed if needed.
+    // Named mappings determine which workspaces to create. Leave unnamed slots
+    // unclaimed so a trailing empty workspace can be renamed if needed.
     let mut mapping = map_named_workspaces(recorded, &state);
 
     // Create named workspaces that do not exist yet, on their recorded output.
@@ -283,7 +276,7 @@ pub fn reconstruct_workspaces(
     // Match unnamed workspaces once every named workspace exists.
     mapping = map_workspaces(recorded, &state);
 
-    // Named workspaces are global in niri; put them back on their recorded
+    // Named workspaces are global in Niri. Put them back on their recorded
     // output before ordering them.
     let mut moved_output = false;
     for r in recorded {
@@ -396,8 +389,8 @@ fn map_workspaces(recorded: &[RecordedWorkspace], live: &[Workspace]) -> HashMap
     mapping
 }
 
-/// Pick the workspace to rename for a missing named workspace: the empty
-/// workspace already at the recorded position, or the trailing empty.
+/// Choose an empty workspace to rename for a missing named workspace. Prefer
+/// the workspace at the recorded position, then try the trailing empty one.
 fn naming_target(
     live: &[Workspace],
     output: &str,
@@ -420,7 +413,7 @@ fn naming_target(
         .map(|ws| ws.id)
 }
 
-/// Read the current workspace list (request-mode connection).
+/// Read the current workspace list through a request-mode connection.
 pub(crate) fn fetch_workspaces(actions: &mut impl IpcClient) -> Result<Vec<Workspace>, Error> {
     match actions.request(Request::Workspaces)? {
         Response::Workspaces(workspaces) => Ok(workspaces),
@@ -433,9 +426,9 @@ pub(crate) fn fetch_workspaces(actions: &mut impl IpcClient) -> Result<Vec<Works
 /// Compute the moves that put every mapped workspace at its recorded ordinal
 /// position on its output.
 ///
-/// Targets are processed in recorded order: each is moved to its final
-/// position, so earlier positions are already settled. Unmapped live
-/// workspaces shift along with the moves and are otherwise left alone.
+/// Process targets in recorded order and move each to its final position.
+/// Earlier positions remain settled. Unmapped live workspaces shift with these
+/// moves but otherwise remain unchanged.
 fn plan_reorder(
     recorded: &[RecordedWorkspace],
     live: &[Workspace],
@@ -473,24 +466,25 @@ pub(crate) fn by_id(id: u64) -> WorkspaceReferenceArg {
     WorkspaceReferenceArg::Id(id)
 }
 
-/// The outcome of restoring one recorded application.
+/// Report the outcome of restoring one recorded application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchOutcome {
-    /// The application's windows were all matched and placed (or the stream
-    /// ended early, as [`DistributeOutcome`] records).
+    /// Window placement completed, timed out, or stopped when the event stream
+    /// ended. [`DistributeOutcome`] stores the outcome and counts.
     Distributed(DistributeOutcome),
-    /// The application was launched once and left to restore itself
-    /// (`policy = "session"`).
+    /// The `session` policy launched the application once so it could restore
+    /// itself.
     Launched,
-    /// The application was not launched because a required field was absent.
+    /// Restore did not launch the application because its policy or a missing
+    /// requirement prevented the launch.
     Skipped {
-        /// Why the application was skipped.
+        /// Explain why restore skipped the application.
         reason: String,
     },
-    /// The application failed to launch or place windows (a niri request error),
-    /// so the run continued without it.
+    /// The application failed to launch or place windows. Restore continued
+    /// without it.
     Failed {
-        /// Why the application failed.
+        /// Explain why the application failed.
         reason: String,
     },
 }
@@ -519,22 +513,24 @@ pub struct RestoreReport {
     pub launches: Vec<LaunchReport>,
 }
 
-/// Run the full restore pipeline over a snapshot document (T-011), in order:
-/// reconstruct workspaces (T-010), then for each recorded application, resolve
-/// its launch command and policy from `[applications]` (configuration takes
-/// precedence over the recorded command, FR-005/AC-005), skip it if the
-/// resolved executable no longer exists (EC-007), and otherwise launch it
-/// according to its policy and distribute its windows to their recorded
+/// Restore a snapshot document. See T-011.
+///
+/// Reconstruct workspaces first. See T-010. For each recorded application,
+/// resolve its launch command and policy from `[applications]`. Configuration
+/// overrides the recorded command. See FR-005 and AC-005. Skip the application
+/// if its resolved executable no longer exists. See EC-007. Otherwise, launch
+/// it according to its policy and distribute its windows to their recorded
 /// workspaces.
 ///
-/// `single` launches once and places every recorded window; `per-window`
-/// launches once per recorded window; `session` launches only when the app is
-/// not already running and lets it restore itself; `ignore` does nothing.
+/// The `single` policy launches once and places every recorded window. The
+/// `per-window` policy launches once per recorded window. The `session` policy
+/// launches only when the app is not running and lets it restore itself. The
+/// `ignore` policy does nothing.
 ///
-/// `exists` decides whether the resolved executable is still present; the
-/// binary passes [`nirivana_launch::executable_exists`], tests inject a
-/// deterministic predicate. `spawner` and `tree` isolate process launching and
-/// window correlation so both can be faked in tests.
+/// The `exists` predicate checks whether the resolved executable is present.
+/// The binary uses [`nirivana_launch::executable_exists`], while tests inject a
+/// deterministic predicate. Tests replace `spawner` and `tree` to control
+/// process launching and window correlation.
 pub fn restore<E: Fn(&str) -> bool>(
     actions: &mut impl IpcClient,
     events: &mut impl IpcClient,
@@ -843,13 +839,13 @@ fn launch_report(
     }
 }
 
-/// The placement for a recorded window: its workspace by the reconciled live
-/// id, sized as a proportion of the owning output's working area.
+/// Build a recorded window's placement from its reconciled live workspace id
+/// and its size relative to the output's working area.
 ///
-/// Windows whose workspace lives on an output that is not connected at restore
-/// time get no placement; they are left wherever they appear rather than moved
-/// onto a guessed output (EC-004). Windows whose recorded workspace could not
-/// be matched or recreated are also left alone.
+/// Return no placement when the recorded workspace's output is disconnected.
+/// Leave those windows where they appear instead of guessing an output. See
+/// EC-004. Also leave windows alone when their recorded workspace has no live
+/// match.
 fn placement_for(
     doc: &SnapshotDocument,
     window_id: u64,
@@ -1125,10 +1121,9 @@ mod tests {
         let mut actions = MockIpc::new();
         let mut events = MockIpc::new();
         events.subscribe().unwrap();
-        // niri re-emits WindowOpenedOrChanged for a window whenever it changes
-        // (our own move/size actions trigger this), interleaved with new
-        // windows appearing. Each distinct window must take exactly one
-        // placement, in first-sighting order.
+        // Niri re-emits WindowOpenedOrChanged after our move and size actions.
+        // These events can interleave with new windows. Each distinct window
+        // must take exactly one placement in first-sighting order.
         events.event(window_opened_or_changed(window(
             40,
             "ghostty",
@@ -1169,8 +1164,8 @@ mod tests {
                 total: 2
             }
         );
-        // Window 40 (first sighting) got placement[0], window 41 got
-        // placement[1]; the re-fires of 40 took no placement.
+        // The first sighting of window 40 took placement[0], and window 41 took
+        // placement[1]. Repeated events for window 40 took no placement.
         let requests = actions.requests();
         assert!(matches!(
             &requests[0],
@@ -1295,7 +1290,7 @@ mod tests {
     fn no_actions_when_layout_already_matches() {
         let mut actions = MockIpc::new();
         let recorded = vec![recorded(1, 0, Some("meta"), "eDP-1")];
-        // Same workspace, new compositor: the live id is unrelated.
+        // The new compositor assigns an unrelated live id to the same workspace.
         let live = vec![workspace(999, 0, Some("meta"), "eDP-1")];
 
         let mapping = reconstruct_workspaces(&mut actions, &recorded, &live).unwrap();
@@ -1391,7 +1386,7 @@ mod tests {
     #[test]
     fn reorders_mapped_workspaces_to_recorded_positions() {
         let mut actions = MockIpc::new();
-        // Recorded order is "second", "first"; live order is the reverse.
+        // Recorded order is "second", "first". Live order is the reverse.
         let recorded = vec![
             recorded(1, 0, Some("second"), "eDP-1"),
             recorded(2, 1, Some("first"), "eDP-1"),
@@ -1801,7 +1796,7 @@ mod tests {
             .expect("placement for recorded window");
 
         assert!(matches!(placement.workspace, WorkspaceReferenceArg::Id(42)));
-        // 800x600 window on a 1920x1200 output (logical scale 1.0).
+        // Use an 800x600 window on a 1920x1200 output at logical scale 1.0.
         let (w, h) = placement.size.expect("a size is recorded");
         assert_eq!(w, 800.0 / 1920.0);
         assert_eq!(h, 600.0 / 1200.0);
@@ -1815,9 +1810,7 @@ mod tests {
                     (
                         key.to_string(),
                         nirivana_config::ApplicationConfig {
-                            command: Some(
-                                command.iter().map(|arg| arg.to_string()).collect(),
-                            ),
+                            command: Some(command.iter().map(|arg| arg.to_string()).collect()),
                             policy: Policy::Single,
                             cwd: None,
                             env: HashMap::new(),
@@ -2423,7 +2416,7 @@ mod tests {
         )));
         events.stays_open();
 
-        // Two placements, one window arrives; the deadline then passes.
+        // One window arrives for two placements. The deadline then passes.
         let outcome = run_distribute(
             &mut actions,
             &mut events,
@@ -2453,8 +2446,8 @@ mod tests {
         )]));
         let mut events = MockIpc::new();
 
-        // Recorded layout has a workspace on an output that is no longer
-        // connected; it must be skipped and reported, not guessed elsewhere.
+        // The recorded layout has a workspace on a disconnected output. Restore
+        // must skip and report it instead of guessing another output.
         let mut doc = doc_with(
             vec![
                 (
@@ -2546,8 +2539,8 @@ mod tests {
             Some(2),
         )));
 
-        // Two records share app_id "ghostty"; the first appearing window goes
-        // to the oldest pending record (FIFO, EC-002).
+        // Two records share app_id "ghostty". The first new window belongs to
+        // the oldest pending record in FIFO order. See EC-002.
         let mut doc = doc_with(
             vec![
                 (

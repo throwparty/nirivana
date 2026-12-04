@@ -1,10 +1,9 @@
-//! Process launching and window correlation.
+//! Launch processes and correlate them with windows.
 //!
-//! Restore spawns commands itself rather than asking Niri to spawn them, so it
-//! knows which process (and therefore which window) belongs to which launch.
-//! Windows are matched by the child pid or a descendant pid, by a unique
-//! `NIRIVANA_LAUNCH_ID` environment marker inherited by the process, and
-//! finally by app_id.
+//! Restore spawns commands directly instead of asking Niri to spawn them. This
+//! records which process and window belong to each launch. Match windows by the
+//! child pid or a descendant pid, then by the inherited `NIRIVANA_LAUNCH_ID`
+//! environment marker, and finally by app_id.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -39,7 +38,7 @@ pub trait Spawner {
     fn spawn(&mut self, spec: &SpawnSpec) -> Result<LaunchId, Error>;
 }
 
-/// The real process spawner.
+/// Spawn processes with `std::process::Command`.
 #[derive(Debug, Default)]
 pub struct SystemSpawner;
 
@@ -71,8 +70,8 @@ impl Spawner for SystemSpawner {
             Error::Launch(format!("could not launch {}: {e}", spec.command.join(" ")))
         })?;
         let pid = child.id();
-        // Reap the child when it exits; otherwise the daemon accumulates
-        // zombies for every application it launches over a session.
+        // Reap the child when it exits so the daemon does not accumulate a
+        // zombie for each application launched during the session.
         std::thread::spawn(move || {
             let mut child = child;
             let _ = child.wait();
@@ -95,14 +94,15 @@ pub struct ProcTree {
 }
 
 impl ProcTree {
-    /// A tree rooted at the real `/proc`.
+    /// Read process relationships from the system `/proc` tree.
     pub fn new() -> Self {
         Self {
             root: PathBuf::from("/proc"),
         }
     }
 
-    /// A tree rooted at `root` (for tests with a synthetic procfs tree).
+    /// Read process relationships from `root`. Tests can supply a synthetic
+    /// procfs tree.
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }

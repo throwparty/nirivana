@@ -1,12 +1,13 @@
-//! Daemon, restore, and preset configuration (TOML at
-//! `$XDG_CONFIG_HOME/nirivana/config.toml`).
+//! Read daemon, restore, and preset configuration from
+//! `$XDG_CONFIG_HOME/nirivana/config.toml`.
 //!
-//! The `[applications]` map routes app_ids to launch commands, restore
-//! policies, and launch environments. Application entries take precedence over
-//! executable paths inferred from `/proc/<pid>/exe` (FR-005, AC-005).
-//! Interpreter-wrapped executables are the documented case for overrides
-//! (EC-007). `[[presets]]` entries describe named-workspace layouts that can be
-//! applied on demand. Unknown keys are tolerated for forward compatibility.
+//! The `[applications]` map associates app_id values with launch commands,
+//! restore policies, and launch environments. Configured commands override
+//! executable paths inferred from `/proc/<pid>/exe`, while policy-only entries
+//! retain the inferred command. See FR-005 and AC-005.
+//! Interpreter-wrapped executables require command overrides. See EC-007.
+//! Each `[[presets]]` entry describes a named workspace layout that users can
+//! apply on demand. Unknown keys remain valid for forward compatibility.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -16,109 +17,110 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-/// How an application's windows are restored.
+/// Control how restore handles an application's windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Policy {
     /// Launch once and place every recorded window.
     #[default]
     Single,
-    /// Let the application restore itself: launch only when not already
-    /// running, and never place its windows.
+    /// Launch only when the application is not running. Let the application
+    /// restore its windows without placing them.
     Session,
-    /// Launch once per recorded window and place the window each launch
-    /// produces.
+    /// Launch once per recorded window and place the window from each launch.
     PerWindow,
     /// Do not launch or place anything for this application.
     Ignore,
 }
 
-/// A configured application.
+/// Configure one application.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApplicationConfig {
-    /// The command, as an argv array. No shell interpretation or whitespace
-    /// splitting is performed. Optional: when omitted, restore falls back to
-    /// the executable inferred from the recorded process.
+    /// Store the command as an argv array. Nirivana does not invoke a shell or
+    /// split arguments on whitespace. When omitted, restore uses the executable
+    /// inferred from the recorded process.
     #[serde(default)]
     pub command: Option<Vec<String>>,
-    /// How restore handles this application's windows.
+    /// Control how restore handles this application's windows.
     #[serde(default)]
     pub policy: Policy,
-    /// Working directory for launches.
+    /// Set the working directory for launches.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Extra environment variables for launches.
+    /// Add environment variables to launches.
     #[serde(default)]
     pub env: HashMap<String, String>,
 }
 
-/// A named-workspace preset.
+/// Define a named workspace preset.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Preset {
-    /// Unique preset name, used by `nirivana apply`.
+    /// Set the unique preset name used by `nirivana apply`.
     pub name: String,
-    /// Target Niri workspace name.
+    /// Set the target Niri workspace name.
     pub workspace: String,
-    /// Optional output to place the workspace on.
+    /// Set the output for the workspace.
     #[serde(default)]
     pub output: Option<String>,
-    /// Optional 1-based workspace position on its output.
+    /// Set the 1-based workspace position on its output.
     #[serde(default)]
     pub index: Option<u8>,
-    /// Windows to open, in order.
+    /// List the windows to open in order.
     #[serde(default)]
     pub windows: Vec<PresetWindow>,
 }
 
-/// One window a preset opens.
+/// Define one window that a preset opens.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PresetWindow {
-    /// The command, as an argv array. `{variable}` placeholders are substituted
-    /// from `nirivana apply --var`.
+    /// Store the command as an argv array. `nirivana apply --var` supplies
+    /// values for `{variable}` placeholders.
     pub command: Vec<String>,
-    /// app_id used for `policy = "session"` detection and as a fallback when
-    /// matching the launched process to its window.
+    /// Set the app_id for `policy = "session"` detection and fallback window
+    /// matching.
     #[serde(default)]
     pub app_id: Option<String>,
-    /// How this entry is launched. Defaults to `single`.
+    /// Set the launch policy. The default is `single`.
     #[serde(default)]
     pub policy: Policy,
-    /// Working directory, after `{variable}` substitution.
+    /// Set the working directory after `{variable}` substitution.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Environment variables, after `{variable}` substitution.
+    /// Set environment variables after `{variable}` substitution.
     #[serde(default)]
     pub env: HashMap<String, String>,
-    /// Optional window size as a fraction of the output's working area.
+    /// Set the window size as a fraction of the output's working area.
     #[serde(default)]
     pub size: Option<(f64, f64)>,
 }
 
-/// The configuration file contents.
+/// Store the configuration file contents.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
-    /// Per-app_id launch policy and command overrides.
+    /// Set launch policies and command overrides by app_id.
     #[serde(default)]
     pub applications: HashMap<String, ApplicationConfig>,
-    /// Named-workspace presets.
+    /// List named workspace presets.
     #[serde(default)]
     pub presets: Vec<Preset>,
-    /// How long restore waits for an application's recorded windows before
-    /// abandoning it and continuing (FR-009, EC-005).
+    /// Set how long restore waits for windows after each launch. When the
+    /// deadline passes, restore stops waiting for that launch's windows and
+    /// continues. The per-window policy applies this timeout separately to
+    /// every recorded window. See FR-009 and EC-005.
     #[serde(default = "default_restore_timeout")]
     pub restore_timeout_secs: u64,
-    /// Minimum time between daemon snapshot writes (FR-003). Only models whose
-    /// state changed since the previous interval produce a write.
+    /// Set the minimum time between daemon snapshot writes. The daemon writes
+    /// only when the model changed since the previous write. See FR-003.
     #[serde(default = "default_snapshot_interval")]
     pub snapshot_interval_secs: u64,
 }
 
-/// Default restore per-application placement timeout: 30 seconds.
+/// Return the default per-launch restore timeout of 30 seconds.
 fn default_restore_timeout() -> u64 {
     30
 }
 
-/// Default minimum interval between daemon snapshot writes: 5 minutes.
+/// Return the default minimum snapshot interval of 5 minutes.
 fn default_snapshot_interval() -> u64 {
     300
 }
@@ -153,9 +155,9 @@ impl Config {
 
 /// Substitute `{variable}` placeholders in `template`.
 ///
-/// A placeholder is the text between the first `{` and the next `}`. Unknown
-/// variables are an error so a typo cannot silently launch the wrong command.
-/// Braces without a closing `}` are left literal.
+/// A placeholder contains the text between the first `{` and the next `}`.
+/// Return an error for an unknown variable so a typo cannot launch the wrong
+/// command. Preserve braces that have no closing `}`.
 pub fn substitute(
     template: &str,
     vars: &HashMap<String, String>,
@@ -204,13 +206,13 @@ impl fmt::Display for SubstitutionError {
 
 impl std::error::Error for SubstitutionError {}
 
-/// Error type for config load.
+/// Report a configuration load failure.
 #[derive(Debug)]
 pub enum Error {
-    /// Underlying IO failure (other than a missing file, which is a default
-    /// config).
+    /// An I/O operation failed. A missing file uses the default configuration
+    /// instead of returning this error.
     Io(io::Error),
-    /// TOML parse failure.
+    /// The TOML parser rejected the configuration.
     Toml(toml::de::Error),
 }
 
@@ -237,7 +239,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The default config path: `$XDG_CONFIG_HOME/nirivana/config.toml`.
+/// Return `$XDG_CONFIG_HOME/nirivana/config.toml` as the default config path.
 pub fn default_path() -> PathBuf {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -248,8 +250,8 @@ pub fn default_path() -> PathBuf {
     dir.join("nirivana/config.toml")
 }
 
-/// Load the config at `path`, treating a missing file as the default (empty)
-/// config.
+/// Load the config at `path`. Return the default empty config when the file is
+/// missing.
 pub fn load(path: impl AsRef<std::path::Path>) -> Result<Config, Error> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(toml::from_str(&text)?),

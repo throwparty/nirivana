@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Errors that can occur when talking to a niri IPC endpoint.
+/// Report a Niri IPC operation failure.
 #[derive(Debug)]
 pub enum Error {
     /// Transport-level failure reading from or writing to the socket.

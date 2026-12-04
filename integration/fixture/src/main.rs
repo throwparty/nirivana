@@ -1,17 +1,18 @@
-//! Deterministic winit window fixture for the T-015 integration harness.
+//! Provide deterministic winit windows for the T-015 integration harness.
 //!
-//! Opens `--count` windows, each reporting the given `--app-id` as its Wayland
-//! application id. Windows stay open until the compositor connection dies (the
-//! harness tears the nested session down), so the harness never has to race a
-//! window that might quit on its own.
+//! Open `--count` windows and set their Wayland application ids to `--app-id`
+//! through winit. A compositor close request closes an individual window. Keep
+//! the fixture process alive until the harness ends the nested session and the
+//! compositor disconnects. This prevents the harness from racing a process that
+//! exits on its own.
 //!
-//! Each window presents solid-color frames via softbuffer: a compositor only
-//! maps an xdg surface once the client commits a buffer, so a fixture that
-//! creates a window but never draws stays unmapped.
+//! Each window presents solid-color frames through softbuffer. A compositor
+//! maps an xdg surface only after the client commits a buffer. A fixture that
+//! creates a window without drawing remains unmapped.
 //!
-//! The nesting niri session treats every toplevel the fixture maps as a window
-//! with `app_id == --app-id`, letting nirivana's application inference and
-//! restore cycle match windows deterministically (AC-002/AC-003).
+//! Nested Niri exposes the fixture's app_id to Nirivana for every mapped
+//! toplevel. Nirivana can then infer applications and match restored windows
+//! deterministically. See AC-002 and AC-003.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -22,7 +23,7 @@ use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
 use winit::platform::wayland::WindowAttributesWayland;
-use winit::window::{WindowId, WindowAttributes};
+use winit::window::{WindowAttributes, WindowId};
 
 #[derive(Debug)]
 struct Args {
@@ -32,20 +33,32 @@ struct Args {
 
 impl Args {
     fn parse() -> Result<Self, String> {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut count = 1;
         let mut app_id = String::from("nirivana-fixture");
-        let mut it = std::env::args().skip(1);
+        let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--count" => {
-                    count = it.next().ok_or("--count needs a value")?.parse().map_err(|e| format!("bad --count: {e}"))?
+                    count = it
+                        .next()
+                        .ok_or("--count requires a value")?
+                        .parse()
+                        .map_err(|e| format!("invalid --count value: {e}"))?
                 }
-                "--app-id" => app_id = it.next().ok_or("--app-id needs a value")?,
+                "--app-id" => app_id = it.next().ok_or("--app-id requires a value")?,
                 other => return Err(format!("unknown argument: {other}")),
             }
         }
         Ok(Self { count, app_id })
     }
+}
+
+fn usage(program: &str) -> String {
+    format!("Usage: {program} [--count N] [--app-id ID]")
 }
 
 struct WindowState {
@@ -65,10 +78,9 @@ impl App {
             return;
         };
         let size = state.surface.as_ref().surface_size();
-        let (Some(width), Some(height)) = (
-            NonZeroU32::new(size.width),
-            NonZeroU32::new(size.height),
-        ) else {
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
             return;
         };
         if state.surface.resize(width, height).is_err() {
@@ -112,10 +124,10 @@ impl ApplicationHandler for App {
                             );
                             println!("fixture window {} app_id {}", title, self.args.app_id);
                         }
-                        Err(err) => eprintln!("fixture error creating surface: {err}"),
+                        Err(err) => eprintln!("fixture failed to create surface: {err}"),
                     }
                 }
-                Err(err) => eprintln!("fixture error creating window: {err}"),
+                Err(err) => eprintln!("fixture failed to create window: {err}"),
             }
         }
     }
@@ -128,9 +140,8 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                // A close request from the compositor closes just this window
-                // (the harness's destructive close-windows step). The process
-                // stays alive until the session itself goes away.
+                // The harness's destructive close-windows step closes only this
+                // window. Keep the process alive until the session ends.
                 self.windows.remove(&window_id);
             }
             WindowEvent::RedrawRequested => self.redraw(window_id),
@@ -152,8 +163,8 @@ impl ApplicationHandler for App {
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse().map_err(|e| {
         format!(
-            "{e}\nusage: {} --count N --app-id ID",
-            std::env::args().next().unwrap_or_default()
+            "{e}\n{}",
+            usage(&std::env::args().next().unwrap_or_default())
         )
     })?;
     let event_loop = EventLoop::new()?;
@@ -164,4 +175,55 @@ fn main() -> Result<(), Box<dyn Error>> {
         context,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn args_default_to_one_fixture_window() {
+        let args = Args::parse_from(Vec::new()).unwrap();
+
+        assert_eq!(args.count, 1);
+        assert_eq!(args.app_id, "nirivana-fixture");
+    }
+
+    #[test]
+    fn args_accept_count_and_app_id() {
+        let args =
+            Args::parse_from(strings(&["--count", "3", "--app-id", "com.test.fixture"])).unwrap();
+
+        assert_eq!(args.count, 3);
+        assert_eq!(args.app_id, "com.test.fixture");
+    }
+
+    #[test]
+    fn args_report_exact_errors() {
+        let cases = [
+            (&["--count"][..], "--count requires a value"),
+            (
+                &["--count", "many"][..],
+                "invalid --count value: invalid digit found in string",
+            ),
+            (&["--app-id"][..], "--app-id requires a value"),
+            (&["--unknown"][..], "unknown argument: --unknown"),
+        ];
+
+        for (args, expected) in cases {
+            assert_eq!(Args::parse_from(strings(args)).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn usage_marks_arguments_as_optional() {
+        assert_eq!(
+            usage("nirivana-fixture"),
+            "Usage: nirivana-fixture [--count N] [--app-id ID]"
+        );
+    }
 }

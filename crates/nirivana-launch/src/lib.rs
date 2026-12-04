@@ -1,49 +1,48 @@
-//! Launch command inference.
+//! Infer launch commands from captured windows.
 //!
-//! Groups captured windows by pid into application instances and infers each
-//! instance's launch command from the real executable path via `/proc/<pid>/exe`
-//! (FR-004). Windows without a pid are excluded (EC-001). Configuration
-//! overrides and restore policies live in `nirivana-config` and are applied by
-//! the restore crate; executable staleness is checked before restore spawns
-//! anything (EC-007).
+//! Group windows by pid into application instances and read each instance's
+//! executable path from `/proc/<pid>/exe`. See FR-004. Exclude windows without
+//! a pid. See EC-001. The restore crate applies configuration overrides and
+//! restore policies from `nirivana-config`. It also checks whether each
+//! executable still exists before spawning it. See EC-007.
 
 use std::path::PathBuf;
 
 use nirivana_model::Model;
 
-/// An application instance: the windows sharing one pid plus the inferred
-/// launch command.
+/// Group the windows that share a pid and store the inferred launch command.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ApplicationInstance {
-    /// The process id that owns this instance's windows.
+    /// Identify the process that owns this instance's windows.
     pub pid: i32,
-    /// The resolved launch command (absolute executable path), if inferable.
+    /// Store the absolute executable path when it can be inferred.
     pub launch_command: Option<PathBuf>,
-    /// Ids of the windows belonging to this instance, ascending.
+    /// List the instance's window ids in ascending order.
     pub window_ids: Vec<u64>,
 }
 
-/// Resolves a pid to the real path of its executable.
+/// Resolve a pid to its executable path.
 pub trait ExecutableResolver {
-    /// The absolute path of the executable backing `pid`, or `None` if it
-    /// cannot be resolved (e.g. the process already exited).
+    /// Return the absolute executable path for `pid`. Return `None` when the
+    /// path cannot be resolved, such as after the process exits.
     fn executable(&self, pid: i32) -> Option<PathBuf>;
 }
 
-/// Reads executable paths from a procfs-style tree (defaults to `/proc`).
+/// Read executable paths from a procfs-style tree rooted at `/proc` by default.
 pub struct ProcResolver {
     root: PathBuf,
 }
 
 impl ProcResolver {
-    /// A resolver rooted at the real `/proc`.
+    /// Resolve executables through the system `/proc` tree.
     pub fn new() -> Self {
         Self {
             root: PathBuf::from("/proc"),
         }
     }
 
-    /// A resolver rooted at `root` (for tests with a synthetic procfs tree).
+    /// Resolve executables through `root`. Tests can supply a synthetic procfs
+    /// tree.
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
@@ -62,11 +61,11 @@ impl ExecutableResolver for ProcResolver {
     }
 }
 
-/// Whether `exe` appears to still exist, resolving a bare name through `$PATH`.
+/// Return whether `exe` exists. Resolve a bare name through `$PATH`.
 ///
-/// Inferred paths under /nix/store or similar immutable stores may not exist
-/// after an upgrade; restore skips applications whose resolved executable is
-/// gone rather than spawning garbage (EC-007).
+/// An upgrade can remove inferred paths under `/nix/store` and other immutable
+/// stores. Restore skips an application when its resolved executable is gone.
+/// See EC-007.
 pub fn executable_exists(exe: &str) -> bool {
     let path = std::path::Path::new(exe);
     if path.components().count() > 1 {

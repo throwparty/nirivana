@@ -1,34 +1,32 @@
 #!/usr/bin/env bash
-# T-015 Nested niri integration harness.
+# Run the T-015 nested Niri integration harness.
 #
-# Boots a real nested niri session as a winit window inside the current niri
-# session, seeds a deterministic multi-window fixture application
-# (integration/fixture, built here), and drives the full
-# snapshot -> close-windows -> restore cycle against it. Asserts, via
-# `niri msg` JSON against the nested session, that:
+# Start nested Niri as a winit window inside the current Niri session. Build the
+# fixture in integration/fixture and seed a deterministic multi-window
+# application. Run snapshot, close-windows, and restore in sequence. Use JSON
+# from `niri msg` to assert these conditions:
 #
-#   * restored windows match the snapshot by output, workspace, application,
-#     and size (as a proportion of the working area) -- AC-002/AC-003,
-#   * the focused workspace never changes during restore -- AC-004.
+#   * Restored windows match the snapshot's output, workspace, application, and
+#     size as a proportion of the working area. See AC-002 and AC-003.
+#   * Restore never changes the focused workspace. See AC-004.
 #
-# Exits non-zero on any mismatch. A leftover wayland socket from a crashed run is
-# warned about and removed; a live one means another run is in progress, which
-# fails unless --force is passed. The nested niri config is
-# integration/nested-config.kdl; a restore config with a per-app_id command
-# override lives in the staging dir so restore respawns the fixture with the
-# same window count the snapshot recorded.
+# Exit nonzero on any mismatch. Warn about and remove stale Wayland sockets from
+# crashed runs. A socket with a listener indicates another run, so fail unless
+# the caller passes --force. Read the nested Niri config from
+# integration/nested-config.kdl. Write a staged restore config whose app_id
+# override launches the same number of fixture windows as the snapshot recorded.
 
 set -euo pipefail
 
-# --- Resolve paths -----------------------------------------------------------
+# Resolve paths.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="$SCRIPT_DIR/nested-config.kdl"
 FIXTURE_MANIFEST="$SCRIPT_DIR/fixture/Cargo.toml"
-# Whether the caller supplied prebuilt binaries (VM test, CI). The defaults
-# below don't count as "provided": a local run with no env vars must still
-# build with cargo, exactly as before.
+# Record whether the VM test or CI supplied prebuilt binaries. Default paths do
+# not count as supplied binaries. A local run without environment variables must
+# still build with cargo.
 FIXTURE_BIN_PROVIDED="${FIXTURE_BIN+x}"
 NIRIVANA_BIN_PROVIDED="${NIRIVANA_BIN+x}"
 FIXTURE_BIN="${FIXTURE_BIN:-$SCRIPT_DIR/fixture/target/debug/nirivana-fixture}"
@@ -55,7 +53,7 @@ FORCE=0
 for arg in "$@"; do
     case "$arg" in
         --force) FORCE=1 ;;
-        *) fail "unknown argument: $arg (expected --force)" ;;
+        *) fail "unknown argument: $arg. Expected --force." ;;
     esac
 done
 
@@ -64,20 +62,19 @@ fail() {
     exit 1
 }
 
-# Whether a Unix socket path currently has a live listener. `ss -xlH` lists only
-# sockets that are actively listening; a leftover socket file appears in the
-# directory but not in its output. The path is matched exactly (anchored by
-# whitespace) so wayland-2 does not collide with wayland-20.
+# Return whether a Unix socket path has a listener. `ss -xlH` omits stale socket
+# files that remain in the directory without listeners. Match the path exactly
+# with surrounding whitespace so wayland-2 does not match wayland-20.
 socket_alive() {
     local path="$1"
     ss -xlH 2>/dev/null | grep -q " ${path} "
 }
 
-# Guard against leftover or concurrent runs. The nested session binds the lowest
-# free wayland-N; the host session (the compositor this harness runs inside)
-# already owns one, and any other live wayland-N socket means another nested
-# niri is running right now. A stale socket file with no listener is left from a
-# crashed previous run and just silently bumps every new run to a higher number.
+# Guard against leftover and concurrent runs. The nested session binds the
+# lowest free wayland-N socket. The host compositor already owns one, so another
+# wayland-N socket with a listener indicates another nested Niri session. A stale
+# socket from a crashed run has no listener and forces later runs to use higher
+# socket numbers.
 HOST_WL="${WAYLAND_DISPLAY:-}"
 for n in $(seq 1 32); do
     sock="$RUNTIME_DIR/wayland-$n"
@@ -85,12 +82,12 @@ for n in $(seq 1 32); do
     [[ "$sock" == "$RUNTIME_DIR/$HOST_WL" ]] && continue
     if socket_alive "$sock"; then
         if (( FORCE )); then
-            echo "harness: WARNING: $sock is active; --force given, continuing"
+            echo "harness: WARNING: $sock is active. Continuing because --force was supplied."
         else
-            fail "$sock is active; a test run appears to be in progress (pass --force to override)"
+            fail "$sock is active and another test may be running. Pass --force to override."
         fi
     else
-        echo "harness: WARNING: $sock is stale from a previous run; removing it"
+        echo "harness: WARNING: removing stale socket $sock from a previous run"
         rm -f "$sock" "$sock.lock"
     fi
 done
@@ -104,11 +101,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- Build the fixture and nirivana ------------------------------------------
+# Build the fixture and nirivana.
 
 echo "harness: building fixture"
 if [[ -n "$FIXTURE_BIN_PROVIDED" && -x "$FIXTURE_BIN" ]]; then
-    echo "harness: using prebuilt fixture binary at $FIXTURE_BIN (skipping cargo build)"
+    echo "harness: using prebuilt fixture binary at $FIXTURE_BIN without a cargo build"
 else
     cargo build --manifest-path "$FIXTURE_MANIFEST" >/dev/null
 fi
@@ -117,7 +114,7 @@ if [[ ! -x "$FIXTURE_BIN" ]]; then
     fail "fixture binary not found at $FIXTURE_BIN"
 fi
 if [[ -n "$NIRIVANA_BIN_PROVIDED" && -x "$NIRIVANA_BIN" ]]; then
-    echo "harness: using prebuilt nirivana binary at $NIRIVANA_BIN (skipping cargo build)"
+    echo "harness: using prebuilt nirivana binary at $NIRIVANA_BIN without a cargo build"
 else
     cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p nirivana >/dev/null
 fi
@@ -125,10 +122,10 @@ if [[ ! -x "$NIRIVANA_BIN" ]]; then
     fail "nirivana binary not found at $NIRIVANA_BIN"
 fi
 
-# Restore config: route the fixture's app_id to a command that opens exactly
-# the recorded number of windows. restore spawns once (policy "single") and
-# matches windows by process identity or app_id; without this override a
-# multi-window instance would be respawned with its inferred command only.
+# Map the fixture's app_id to a command that opens the recorded number of
+# windows. The single policy spawns once and matches windows by process identity
+# or app_id. Without this override, restore would run only the inferred
+# executable and could not recreate every fixture window.
 mkdir -p "$CONFIG_HOME/nirivana"
 cat >"$CONFIG_HOME/nirivana/config.toml" <<EOF
 restore_timeout_secs = $RESTORE_TIMEOUT
@@ -147,14 +144,14 @@ command = ["$FIXTURE_BIN", "--count", "1", "--app-id", "$FIXTURE_APP_ID"]
 command = ["$FIXTURE_BIN", "--count", "1", "--app-id", "$FIXTURE_APP_ID"]
 EOF
 
-# --- Boot nested niri as a winit window --------------------------------------
+# Boot nested Niri as a winit window.
 
-# Cargo-built binaries (the fixture) carry no RUNPATH, so on NixOS their dlopen
-# of libwayland-client and libxkbcommon fails (winit NoWaylandLib/XKBNotFound).
-# The nested niri binary finds both through its own RUNPATH; export just those
-# dirs (not the whole runpath, which carries niri's glibc and would crash the
-# fixture) so children spawned via `niri msg action spawn` inherit them (seed
-# and restore respawn).
+# The Cargo-built fixture has no RUNPATH, so winit cannot load
+# libwayland-client or libxkbcommon on NixOS and reports NoWaylandLib or
+# XKBNotFound. Nested Niri finds both libraries through its own RUNPATH. Export
+# only those library directories so `niri msg action spawn` passes them to the
+# seed and restore processes. Exporting Niri's full RUNPATH would also expose
+# its glibc and crash the fixture.
 NIRI_RUNPATH="$(readelf -d "$(readlink -f "$NIRI_BIN")" 2>/dev/null |
     sed -n 's/.*Library runpath: \[\(.*\)\].*/\1/p')"
 CLIENT_LIB_DIRS="$(printf '%s\n' "$NIRI_RUNPATH" | tr ':' '\n' |
@@ -170,8 +167,8 @@ echo "harness: booting nested niri"
 NIRI_LOG=trace "$NIRI_BIN" -c "$CONFIG" >"$NESTED_LOG" 2>&1 &
 NESTED_PID=$!
 
-# The nested session picks its own sockets (wayland-2, wayland-3, ...) and IPC
-# path automatically; parse them from its log. niri logs both on startup.
+# The nested session selects a Wayland socket such as wayland-2 or wayland-3
+# and an IPC path. Niri logs both paths at startup, so parse them from the log.
 deadline=$((SECONDS + BOOT_TIMEOUT))
 while :; do
     if ! kill -0 "$NESTED_PID" 2>/dev/null; then
@@ -196,7 +193,7 @@ done
 [[ -S "$NESTED_IPC" ]] || fail "IPC socket $NESTED_IPC missing"
 echo "harness: nested session on wayland=$NESTED_WL ipc=$NESTED_IPC"
 
-# --- Helpers that target the nested session ----------------------------------
+# Define helpers that target the nested session.
 
 nmsg() {
     NIRI_SOCKET="$NESTED_IPC" "$NIRI_BIN" msg -j "$@"
@@ -217,22 +214,22 @@ wait_for_window_count() {
             return 0
         fi
         if ((SECONDS > deadline)); then
-            fail "timed out waiting for $expected window(s), have $count"
+            fail "window wait timed out: expected $expected, found $count"
         fi
         sleep 0.2
     done
 }
 
-# --- Seed the fixture: one launch, N windows (AC-003) ------------------------
+# Seed the fixture with one launch and N windows. See AC-003.
 
-echo "harness: seeding $FIXTURE_APP_ID ($WINDOW_COUNT windows, single launch)"
+echo "harness: seeding $FIXTURE_APP_ID with $WINDOW_COUNT windows in one launch"
 nmsg action spawn -- "$FIXTURE_BIN" --count "$WINDOW_COUNT" --app-id "$FIXTURE_APP_ID" >/dev/null
 
 wait_for_window_count "$WINDOW_COUNT"
 
-# Put each fixture window on its own named workspace so the round trip can be
-# asserted per-workspace. Windows are moved by id with focus: false; workspaces
-# are indexed 1..N (niri is 1-based).
+# Put each fixture window on its own named workspace so the test can compare
+# each workspace after the round trip. Move windows by id with focus: false.
+# Niri indexes workspaces from 1 to N.
 i=1
 for wid in $(nmsg windows | jq -r '.[].id' | sort -n); do
     nmsg action move-window-to-workspace "$i" --window-id "$wid" --focus false >/dev/null
@@ -244,15 +241,15 @@ done
 nmsg action focus-workspace 1 >/dev/null
 sleep 0.5
 
-# --- Snapshot the seeded session ---------------------------------------------
+# Snapshot the seeded session.
 
 echo "harness: snapshotting nested session"
 nirivana snapshot --output "$SNAPSHOT" >/dev/null
 [[ -s "$SNAPSHOT" ]] || fail "snapshot not written"
 
-# --- Close everything, then restore ------------------------------------------
+# Close every window, then restore.
 
-echo "harness: close-windows (destructive)"
+echo "harness: closing all windows for the destructive restore test"
 nirivana test close-windows >/dev/null
 
 focused_before="$(nmsg workspaces | jq -r '.[] | select(.is_focused) | .idx')"
@@ -267,17 +264,17 @@ echo "harness: focused workspace before=$focused_before after=$focused_after"
 
 wait_for_window_count "$WINDOW_COUNT"
 
-# --- Assert restored windows match the snapshot ------------------------------
+# Assert that restored windows match the snapshot.
 
 nmsg windows >"$ACTUAL_JSON"
 nmsg workspaces >"$STAGE_DIR/workspaces.json"
 nmsg outputs >"$STAGE_DIR/outputs.json"
 
-# Expected set from the snapshot document: for every recorded window, its
-# (output, workspace name, app_id, width/height as a fraction of the output
-# logical size). Actual set from the live session, normalized the same way.
-# Live windows carry no workspace name; join via workspaces by workspace id.
-# Compare as sorted multisets.
+# Build an expected record for every window in the snapshot. Include its output,
+# workspace name, app_id, width, and height. Express size as a fraction of the
+# output's logical size. Normalize live windows to the same records. Live windows
+# have no workspace name, so join workspaces by workspace id. Compare the records
+# as sorted multisets.
 build_expected() {
     jq -n \
         --slurpfile doc "$SNAPSHOT" '
@@ -336,16 +333,16 @@ while :; do
         break
     fi
     if ((SECONDS > deadline)); then
-        echo "--- expected ---" >&2
+        echo "expected:" >&2
         jq . "$EXPECTED_JSON" >&2
-        echo "--- actual ---" >&2
+        echo "actual:" >&2
         jq . "$STAGE_DIR/actual-normalized.json" >&2
         fail "restored windows do not match the snapshot"
     fi
     sleep 0.2
 done
 
-# --- Apply a preset: new workspace, one launch per window --------------------
+# Apply a preset that creates a workspace and launches each window separately.
 
 echo "harness: applying fixture-preset"
 nirivana apply fixture-preset >"$STAGE_DIR/apply.log" 2>&1 ||
@@ -360,6 +357,6 @@ preset_windows="$(nmsg windows |
     fail "expected 2 windows on the preset workspace, got $preset_windows"
 focused_name="$(nmsg workspaces | jq -r '.[] | select(.is_focused) | .name // ""')"
 [[ "$focused_name" == "preset" ]] ||
-    fail "preset workspace was not focused (got '$focused_name')"
+    fail "preset workspace was not focused. Focused workspace: '$focused_name'"
 
 echo "harness: PASS"

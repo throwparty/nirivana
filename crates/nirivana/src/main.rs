@@ -12,7 +12,7 @@ use nirivana_model::Model;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 #[derive(Parser)]
-#[command(name = "nirivana", about = "Niri session management")]
+#[command(name = "nirivana", about = "Save and restore Niri sessions")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -20,59 +20,61 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Probe the live session and print state as JSON.
+    /// Read live session state and print it as JSON.
     Probe {
         #[command(subcommand)]
         target: ProbeTarget,
     },
-    /// Dev check: folded model must equal a fresh request of windows, workspaces, outputs.
+    /// Compare the folded model with fresh window and workspace requests.
     Check,
-    /// Print the applications that would be inferred from the live session.
+    /// Print the application instances inferred from the live session.
     Infer,
-    /// Capture the session to the versioned snapshot document.
+    /// Capture the session in a versioned snapshot document.
     Snapshot {
-        /// Output path (defaults to ~/.local/share/nirivana/session.json).
+        /// Write the snapshot to this path. The default is ~/.local/share/nirivana/session.json.
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Recreate a snapshot's session state in the current session.
+    /// Restore session state from a snapshot.
     ///
-    /// Reconstructs the recorded workspace layout, then spawns each recorded
-    /// application once and distributes its windows to their recorded
-    /// workspaces. Pre-existing and unmatched windows are left untouched.
+    /// Reconstruct the recorded workspace layout, launch each application
+    /// according to its policy, and place its windows on their recorded
+    /// workspaces. Leave pre-existing and unmatched windows untouched.
     Restore {
-        /// Snapshot input path (defaults to ~/.local/share/nirivana/session.json).
+        /// Read the snapshot from this path. The default is ~/.local/share/nirivana/session.json.
         #[arg(short, long)]
         input: Option<PathBuf>,
-        /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
+        /// Read configuration from this path. The default is $XDG_CONFIG_HOME/nirivana/config.toml.
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Apply a named workspace preset from the config.
+    /// Open a named workspace preset from the configuration.
     Apply {
-        /// Preset name from `[[presets]]`.
+        /// Select a preset by name.
         preset: String,
-        /// Variable substitution, as KEY=VALUE. Repeat for multiple variables.
+        /// Set a variable as KEY=VALUE. Repeat this option to set multiple variables.
         #[arg(long = "var", value_name = "KEY=VALUE")]
         vars: Vec<String>,
         /// Do not focus the preset workspace after applying it.
         #[arg(long)]
         no_focus: bool,
-        /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
+        /// Read configuration from this path. The default is $XDG_CONFIG_HOME/nirivana/config.toml.
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Capture loop: fold the event stream and write the snapshot at most once
-    /// per interval (default 300s, from config), only when the model changed.
+    /// Capture session changes and write snapshots.
+    ///
+    /// Fold the Niri event stream into the session model. Write a changed model
+    /// at most once per configured interval. The default interval is 300 seconds.
     Daemon {
-        /// Snapshot output path (defaults to ~/.local/share/nirivana/session.json).
+        /// Write snapshots to this path. The default is ~/.local/share/nirivana/session.json.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Config file path (defaults to $XDG_CONFIG_HOME/nirivana/config.toml).
+        /// Read configuration from this path. The default is $XDG_CONFIG_HOME/nirivana/config.toml.
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Destructive and experimental commands for the restore test cycle.
+    /// Run destructive and experimental restore test commands.
     Test {
         #[command(subcommand)]
         target: TestTarget,
@@ -87,44 +89,44 @@ enum ProbeTarget {
     Workspaces,
     /// Print connected outputs.
     Outputs,
-    /// Print the event stream as events arrive.
+    /// Print each Niri event as it arrives.
     Events,
 }
 
 #[derive(Subcommand)]
 enum TestTarget {
-    /// Close every open window.
+    /// Close every open window for the restore test cycle.
     ///
-    /// Destructive. Used by the restore test cycle; not for normal use.
+    /// This command is destructive. Do not use it during a normal session.
     CloseWindows,
-    /// Spawn one application and place its window.
+    /// Launch one application and place its window.
     ///
-    /// Used by the restore test cycle to verify a spawned window lands on a
-    /// target workspace, sized as recorded, without stealing focus.
+    /// Verify that the window reaches the target workspace at the requested
+    /// size without changing focus.
     Restore(RestoreArgs),
 }
 
-/// The snapshot write sink used by the daemon capture loop.
+/// Write snapshots for the daemon capture loop.
 type FlushFn<'a> = dyn FnMut(&mut Model) -> Result<(), Box<dyn std::error::Error>> + 'a;
 
-/// The daemon's event source: yields the next event, waiting at most `timeout`.
+/// Wait at most `timeout` for each event from the daemon event source.
 type EventSourceFn<'a> = dyn FnMut(Duration) -> Result<PollEvent, Box<dyn std::error::Error>> + 'a;
 
 #[derive(Args)]
 struct RestoreArgs {
-    /// The app_id of the window to place.
+    /// Set the app_id of the window to place.
     #[arg(long)]
     app_id: String,
-    /// The target workspace index to move the window to.
+    /// Set the target workspace index.
     #[arg(long, default_value_t = 1)]
     workspace_index: u8,
-    /// The recorded window width as a percentage of the working area.
+    /// Set the recorded window width as a percentage of the working area.
     #[arg(long)]
     width_pct: Option<f64>,
-    /// The recorded window height as a percentage of the working area.
+    /// Set the recorded window height as a percentage of the working area.
     #[arg(long)]
     height_pct: Option<f64>,
-    /// The command to spawn, as a single string (split on whitespace).
+    /// Command to spawn as one string. Nirivana splits the string on whitespace.
     #[arg(long, required = true)]
     command: String,
 }
@@ -183,10 +185,10 @@ fn probe(target: ProbeTarget) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Assert that folding the event stream equals a fresh request of state.
+/// Check that the folded model matches fresh window and workspace state.
 ///
-/// Uses two connections: one stays in request mode for the fresh snapshot,
-/// the other subscribes and folds the up-front full state.
+/// One connection requests the current state. A second connection subscribes
+/// to the event stream and folds the initial full state.
 fn check() -> Result<(), Box<dyn std::error::Error>> {
     let fresh_model = capture_model()?;
     let workspaces = fresh_model.workspaces().clone();
@@ -223,7 +225,7 @@ fn check() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if failures.is_empty() {
-        println!("check: folded model matches fresh request (workspaces, windows); outputs seeded");
+        println!("check: folded model matches fresh workspace and window state");
         Ok(())
     } else {
         Err(format!("check failed: mismatched {failures:?}").into())
@@ -234,7 +236,7 @@ fn json_value<T: serde::Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
 }
 
-/// Print the application instances that would be inferred from the live session.
+/// Print the application instances inferred from the live session.
 fn infer() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = SocketClient::connect()?;
     let windows = match client.request(Request::Windows)? {
@@ -251,7 +253,7 @@ fn infer() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Fetch the full session into a model via a fresh request of outputs, workspaces, windows.
+/// Request outputs, workspaces, and windows, then store them in a model.
 fn capture_model() -> Result<Model, Box<dyn std::error::Error>> {
     let mut client = SocketClient::connect()?;
     let outputs = match client.request(Request::Outputs)? {
@@ -274,7 +276,7 @@ fn capture_model() -> Result<Model, Box<dyn std::error::Error>> {
     Ok(model)
 }
 
-/// Capture the session to the versioned snapshot document.
+/// Capture the session in a versioned snapshot document.
 fn snapshot(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let model = capture_model()?;
     let resolver = nirivana_launch::ProcResolver::new();
@@ -283,11 +285,11 @@ fn snapshot(output: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
 
     let path = output.unwrap_or_else(nirivana_snapshot::default_path);
     nirivana_snapshot::write_atomic(&path, &doc)?;
-    println!("snapshot written to {}", path.display());
+    println!("wrote snapshot to {}", path.display());
     Ok(())
 }
 
-/// Recreate a snapshot's session state in the current session.
+/// Restore session state from a snapshot.
 fn restore(
     input: Option<PathBuf>,
     config_path: Option<PathBuf>,
@@ -312,10 +314,10 @@ fn restore(
         &tree,
     )?;
     println!(
-        "reconstructed {} workspace(s), handled {} application(s)",
-        report.reconstructed_workspaces,
-        report.launches.len()
+        "workspace reconstruction actions: {}",
+        report.reconstructed_workspaces
     );
+    println!("application outcomes: {}", report.launches.len());
     if !report.unmapped_workspaces.is_empty() {
         println!(
             "  unmapped workspaces: {}",
@@ -329,30 +331,36 @@ fn restore(
     Ok(())
 }
 
-/// Print one launch outcome line.
+/// Print the outcome of one application launch.
 fn print_launch_outcome(launch: &nirivana_restore::LaunchReport) {
-    let app = launch.app_id.as_deref().unwrap_or("(no app_id)");
+    let line = launch_outcome_line(launch);
+    println!("{line}");
+}
+
+/// Format the outcome of one application launch.
+fn launch_outcome_line(launch: &nirivana_restore::LaunchReport) -> String {
+    let app = launch.app_id.as_deref().unwrap_or("no app_id");
     match &launch.outcome {
         nirivana_restore::LaunchOutcome::Distributed(
             nirivana_restore::DistributeOutcome::Distributed { placed, total },
-        ) => println!("  {app}: placed {placed}/{total} window(s)"),
+        ) => format!("  {app}: window placements {placed}/{total}"),
         nirivana_restore::LaunchOutcome::Distributed(
             nirivana_restore::DistributeOutcome::StreamEnded { placed, total },
-        ) => println!("  {app}: event stream ended after {placed}/{total} window(s)"),
+        ) => format!("  {app}: event stream ended with window placements {placed}/{total}"),
         nirivana_restore::LaunchOutcome::Distributed(
             nirivana_restore::DistributeOutcome::TimedOut { placed, total },
-        ) => println!("  {app}: timed out waiting for windows after {placed}/{total} window(s)"),
-        nirivana_restore::LaunchOutcome::Launched => println!("  {app}: launched"),
+        ) => format!("  {app}: window placement timed out at {placed}/{total}"),
+        nirivana_restore::LaunchOutcome::Launched => format!("  {app}: launched"),
         nirivana_restore::LaunchOutcome::Skipped { reason } => {
-            println!("  {app}: skipped ({reason})")
+            format!("  {app}: skipped: {reason}")
         }
         nirivana_restore::LaunchOutcome::Failed { reason } => {
-            println!("  {app}: failed ({reason})")
+            format!("  {app}: failed: {reason}")
         }
     }
 }
 
-/// Apply a named workspace preset.
+/// Open a named workspace preset.
 fn apply(
     preset_name: String,
     raw_vars: Vec<String>,
@@ -362,10 +370,10 @@ fn apply(
     let mut vars = HashMap::new();
     for entry in raw_vars {
         let Some((key, value)) = entry.split_once('=') else {
-            return Err(format!("--var expects KEY=VALUE, got {entry:?}").into());
+            return Err(format!("--var requires KEY=VALUE. Received {entry:?}.").into());
         };
         if key.is_empty() {
-            return Err(format!("--var has an empty key: {entry:?}").into());
+            return Err(format!("--var requires a non-empty key. Received {entry:?}.").into());
         }
         vars.insert(key.to_string(), value.to_string());
     }
@@ -398,17 +406,16 @@ fn apply(
     Ok(())
 }
 
-/// Whether a command's executable still exists (EC-007).
+/// Return whether the command's executable still exists. See EC-007.
 fn executable_exists(exe: &str) -> bool {
     nirivana_launch::executable_exists(exe)
 }
 
-/// Run the capture loop until the event stream ends.
+/// Run the capture loop until the event stream ends or a signal requests stop.
 ///
-/// Outputs are seeded once at connect and re-fetched on demand when a workspace
-/// references an output the model does not yet know. The loop folds every event
-/// into the model and, at most once per `config.snapshot_interval_secs`, writes
-/// a snapshot only when the model changed since the previous write (FR-003).
+/// Seed outputs when the daemon connects and fetch them again when a workspace
+/// references an unknown output. Fold every event into the model. Write a
+/// changed model at most once per `config.snapshot_interval_secs`. See FR-003.
 fn daemon(
     output: Option<PathBuf>,
     config_path: Option<PathBuf>,
@@ -436,17 +443,16 @@ fn daemon(
         &mut |timeout| events.poll_event(timeout).map_err(Into::into),
         &mut |model| flush_snapshot(&mut outputs, model, &path),
     )?;
-    println!("daemon: stopped after {writes} snapshot write(s)");
+    println!("daemon: stopped; snapshot writes {writes}");
     Ok(())
 }
 
-/// The daemon's core loop, parameterized over time, events, and the write sink
-/// so the write cadence is unit-testable against a scripted event source.
+/// Run the daemon loop with injected time, event, and write functions so tests
+/// can script the write cadence.
 ///
-/// Events fold into the model; when one changed it, a dirty flag is set. The
-/// loop wakes at least every `tick` so a shutdown signal is noticed promptly,
-/// and writes the snapshot at most once per interval when the model is dirty.
-/// `Eof` and `stop` both flush any pending change before returning.
+/// Set the dirty flag when an event changes the model. Wake at least every
+/// `tick` to observe shutdown signals. Write a dirty model at most once per
+/// interval. Both `Eof` and `stop` flush a pending change before returning.
 #[allow(clippy::too_many_arguments)]
 fn run_capture_loop(
     initial_outputs: HashMap<String, Output>,
@@ -501,8 +507,9 @@ fn run_capture_loop(
     }
 }
 
-/// Fetch the connected outputs (request-mode client; a subscribed connection
-/// can no longer issue requests).
+/// Fetch connected outputs through a request-mode client.
+///
+/// Subscribed connections cannot issue requests.
 fn fetch_outputs(
     client: &mut impl IpcClient,
 ) -> Result<HashMap<String, Output>, Box<dyn std::error::Error>> {
@@ -514,8 +521,8 @@ fn fetch_outputs(
 
 /// Serialize the model to a snapshot document and write it atomically.
 ///
-/// Workspaces often reference outputs that were connected before the daemon
-/// started; re-fetch outputs on demand so the document is complete.
+/// Fetch outputs on demand because workspaces can reference outputs that were
+/// connected before the daemon started.
 fn flush_snapshot(
     outputs: &mut impl IpcClient,
     model: &mut Model,
@@ -535,11 +542,11 @@ fn flush_snapshot(
 fn close_windows() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = SocketClient::connect()?;
     let count = close_windows_with(&mut client)?;
-    println!("closed {count} windows");
+    println!("closed windows: {count}");
     Ok(())
 }
 
-/// Run a `test` subcommand.
+/// Run the selected `test` subcommand.
 fn test(target: TestTarget) -> Result<(), Box<dyn std::error::Error>> {
     match target {
         TestTarget::CloseWindows => close_windows(),
@@ -547,7 +554,7 @@ fn test(target: TestTarget) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Spawn one application and place its window on the target workspace.
+/// Launch one application and place its window on the target workspace.
 fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
     let command: Vec<String> = args.command.split_whitespace().map(String::from).collect();
     if command.is_empty() {
@@ -586,17 +593,16 @@ fn restore_one(args: RestoreArgs) -> Result<(), Box<dyn std::error::Error>> {
     )? {
         nirivana_restore::DistributeOutcome::Distributed { placed, .. } => {
             println!(
-                "placed {placed} window(s) on workspace {}",
+                "placed windows on workspace {}: {placed}",
                 args.workspace_index
             );
             Ok(())
         }
-        nirivana_restore::DistributeOutcome::StreamEnded { placed, total } => Err(format!(
-            "event stream ended before all {total} placements were filled ({placed} placed)"
-        )
-        .into()),
+        nirivana_restore::DistributeOutcome::StreamEnded { placed, total } => {
+            Err(format!("event stream ended with {placed} of {total} windows placed").into())
+        }
         nirivana_restore::DistributeOutcome::TimedOut { placed, total } => Err(format!(
-            "timed out waiting for windows after {placed}/{total} placements were filled"
+            "window placement timed out with {placed} of {total} windows placed"
         )
         .into()),
     }
@@ -623,6 +629,7 @@ fn close_windows_with(client: &mut impl IpcClient) -> Result<usize, Box<dyn std:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
     use nirivana_ipc::niri_ipc::Request;
     use nirivana_testkit::fixtures::{
         output, window, window_opened_or_changed, workspaces_changed,
@@ -698,8 +705,8 @@ mod tests {
         )
         .unwrap();
 
-        // One write per interval despite the intervening idle boundary, and a
-        // burst inside one interval still yields at most one write.
+        // An idle interval does not cause another write. A burst within one
+        // interval produces only one write.
         assert_eq!(writes, 2);
         assert_eq!(written, 2);
     }
@@ -819,8 +826,8 @@ mod tests {
             Some(10),
             Some(1),
         )));
-        // Draining the scripted events then reports TimedOut (silent stream),
-        // then the driver cap ends the loop with Eof.
+        // After the scripted events drain, the mock reports TimedOut for the
+        // silent stream. The driver cap then ends the loop with Eof.
         stream.subscribe().unwrap();
         stream.stays_open();
         let polls = std::cell::Cell::new(0);
@@ -896,7 +903,7 @@ mod tests {
             Some("ghostty"),
             "inferred from the window's app_id"
         );
-        // The unknown output was fetched and seeded into the model.
+        // The flush fetched the unknown output and seeded it into the model.
         assert!(model.outputs().contains_key("eDP-1"));
         assert!(outputs
             .requests()
@@ -944,5 +951,241 @@ mod tests {
         assert_eq!(count, 0);
         assert_eq!(mock.requests().len(), 1);
         assert!(matches!(mock.requests()[0], Request::Windows));
+    }
+
+    fn long_help(path: &[&str]) -> String {
+        let mut root = Cli::command();
+        let mut command = &mut root;
+        for name in path {
+            command = command.find_subcommand_mut(name).unwrap();
+        }
+        let bin_name = std::iter::once("nirivana")
+            .chain(path.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        command.set_bin_name(bin_name);
+        command.render_long_help().to_string()
+    }
+
+    #[test]
+    fn root_long_help_matches_user_facing_text() {
+        assert_eq!(
+            long_help(&[]),
+            concat!(
+                "Save and restore Niri sessions\n",
+                "\n",
+                "Usage: nirivana <COMMAND>\n",
+                "\n",
+                "Commands:\n",
+                "  probe     Read live session state and print it as JSON\n",
+                "  check     Compare the folded model with fresh window and workspace requests\n",
+                "  infer     Print the application instances inferred from the live session\n",
+                "  snapshot  Capture the session in a versioned snapshot document\n",
+                "  restore   Restore session state from a snapshot\n",
+                "  apply     Open a named workspace preset from the configuration\n",
+                "  daemon    Capture session changes and write snapshots\n",
+                "  test      Run destructive and experimental restore test commands\n",
+                "  help      Print this message or the help of the given subcommand(s)\n",
+                "\n",
+                "Options:\n",
+                "  -h, --help\n",
+                "          Print help\n",
+            )
+        );
+    }
+
+    #[test]
+    fn restore_long_help_matches_user_facing_text() {
+        assert_eq!(
+            long_help(&["restore"]),
+            concat!(
+                "Restore session state from a snapshot.\n",
+                "\n",
+                "Reconstruct the recorded workspace layout, launch each application according to its policy, and place its windows on their recorded workspaces. Leave pre-existing and unmatched windows untouched.\n",
+                "\n",
+                "Usage: nirivana restore [OPTIONS]\n",
+                "\n",
+                "Options:\n",
+                "  -i, --input <INPUT>\n",
+                "          Read the snapshot from this path. The default is ~/.local/share/nirivana/session.json\n",
+                "\n",
+                "      --config <CONFIG>\n",
+                "          Read configuration from this path. The default is $XDG_CONFIG_HOME/nirivana/config.toml\n",
+                "\n",
+                "  -h, --help\n",
+                "          Print help (see a summary with '-h')\n",
+            )
+        );
+    }
+
+    #[test]
+    fn apply_long_help_matches_user_facing_text() {
+        assert_eq!(
+            long_help(&["apply"]),
+            concat!(
+                "Open a named workspace preset from the configuration\n",
+                "\n",
+                "Usage: nirivana apply [OPTIONS] <PRESET>\n",
+                "\n",
+                "Arguments:\n",
+                "  <PRESET>\n",
+                "          Select a preset by name\n",
+                "\n",
+                "Options:\n",
+                "      --var <KEY=VALUE>\n",
+                "          Set a variable as KEY=VALUE. Repeat this option to set multiple variables\n",
+                "\n",
+                "      --no-focus\n",
+                "          Do not focus the preset workspace after applying it\n",
+                "\n",
+                "      --config <CONFIG>\n",
+                "          Read configuration from this path. The default is $XDG_CONFIG_HOME/nirivana/config.toml\n",
+                "\n",
+                "  -h, --help\n",
+                "          Print help\n",
+            )
+        );
+    }
+
+    #[test]
+    fn daemon_long_help_matches_user_facing_text() {
+        assert_eq!(
+            long_help(&["daemon"]),
+            concat!(
+                "Capture session changes and write snapshots.\n",
+                "\n",
+                "Fold the Niri event stream into the session model. Write a changed model at most once per configured interval. The default interval is 300 seconds.\n",
+                "\n",
+                "Usage: nirivana daemon [OPTIONS]\n",
+                "\n",
+                "Options:\n",
+                "  -o, --output <OUTPUT>\n",
+                "          Write snapshots to this path. The default is ~/.local/share/nirivana/session.json\n",
+                "\n",
+                "      --config <CONFIG>\n",
+                "          Read configuration from this path. The default is $XDG_CONFIG_HOME/nirivana/config.toml\n",
+                "\n",
+                "  -h, --help\n",
+                "          Print help (see a summary with '-h')\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_restore_long_help_matches_user_facing_text() {
+        assert_eq!(
+            long_help(&["test", "restore"]),
+            concat!(
+                "Launch one application and place its window.\n",
+                "\n",
+                "Verify that the window reaches the target workspace at the requested size without changing focus.\n",
+                "\n",
+                "Usage: nirivana test restore [OPTIONS] --app-id <APP_ID> --command <COMMAND>\n",
+                "\n",
+                "Options:\n",
+                "      --app-id <APP_ID>\n",
+                "          Set the app_id of the window to place\n",
+                "\n",
+                "      --workspace-index <WORKSPACE_INDEX>\n",
+                "          Set the target workspace index\n",
+                "          \n",
+                "          [default: 1]\n",
+                "\n",
+                "      --width-pct <WIDTH_PCT>\n",
+                "          Set the recorded window width as a percentage of the working area\n",
+                "\n",
+                "      --height-pct <HEIGHT_PCT>\n",
+                "          Set the recorded window height as a percentage of the working area\n",
+                "\n",
+                "      --command <COMMAND>\n",
+                "          Command to spawn as one string. Nirivana splits the string on whitespace\n",
+                "\n",
+                "  -h, --help\n",
+                "          Print help (see a summary with '-h')\n",
+            )
+        );
+    }
+
+    fn report_with_outcome(
+        outcome: nirivana_restore::LaunchOutcome,
+    ) -> nirivana_restore::LaunchReport {
+        nirivana_restore::LaunchReport {
+            app_id: Some("ghostty".into()),
+            command: None,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn launch_outcome_lines_match_user_facing_text() {
+        use nirivana_restore::{DistributeOutcome, LaunchOutcome};
+
+        let cases = [
+            (
+                LaunchOutcome::Distributed(DistributeOutcome::Distributed {
+                    placed: 3,
+                    total: 3,
+                }),
+                "  ghostty: window placements 3/3",
+            ),
+            (
+                LaunchOutcome::Distributed(DistributeOutcome::StreamEnded {
+                    placed: 1,
+                    total: 2,
+                }),
+                "  ghostty: event stream ended with window placements 1/2",
+            ),
+            (
+                LaunchOutcome::Distributed(DistributeOutcome::TimedOut {
+                    placed: 0,
+                    total: 2,
+                }),
+                "  ghostty: window placement timed out at 0/2",
+            ),
+            (LaunchOutcome::Launched, "  ghostty: launched"),
+            (
+                LaunchOutcome::Skipped {
+                    reason: "already running".into(),
+                },
+                "  ghostty: skipped: already running",
+            ),
+            (
+                LaunchOutcome::Failed {
+                    reason: "spawn failed".into(),
+                },
+                "  ghostty: failed: spawn failed",
+            ),
+        ];
+
+        for (outcome, expected) in cases {
+            assert_eq!(launch_outcome_line(&report_with_outcome(outcome)), expected);
+        }
+
+        let mut without_app_id = report_with_outcome(LaunchOutcome::Launched);
+        without_app_id.app_id = None;
+        assert_eq!(
+            launch_outcome_line(&without_app_id),
+            "  no app_id: launched"
+        );
+    }
+
+    #[test]
+    fn var_requires_key_value_syntax() {
+        let error = apply("unused".into(), vec!["missing-equals".into()], false, None).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "--var requires KEY=VALUE. Received \"missing-equals\"."
+        );
+    }
+
+    #[test]
+    fn var_requires_a_non_empty_key() {
+        let error = apply("unused".into(), vec!["=value".into()], false, None).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "--var requires a non-empty key. Received \"=value\"."
+        );
     }
 }

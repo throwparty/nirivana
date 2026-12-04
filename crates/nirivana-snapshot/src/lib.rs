@@ -1,11 +1,10 @@
-//! Versioned session document.
+//! Serialize session state in a versioned JSON document.
 //!
-//! Serializes the model plus inferred applications into a JSON document shaped
-//! `{version, outputs, workspaces, applications, windows}` (FR-001, FR-003).
-//! Workspaces are keyed by output name then per-output workspace index; windows
-//! are keyed by id and referenced from workspaces and applications. Writes are
-//! atomic (temp file plus rename). Load tolerates unknown fields for forward
-//! compatibility (NFR-004).
+//! The document contains `{version, outputs, workspaces, applications, windows}`.
+//! See FR-001 and FR-003. Output names and per-output workspace indices key the
+//! workspace records. Window ids key the window records, which workspaces and
+//! applications reference. Atomic writes use a temporary file and rename. Load
+//! accepts unknown fields for forward compatibility. See NFR-004.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,10 +19,10 @@ use serde::{Deserialize, Serialize};
 /// Current snapshot schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// The versioned session document.
+/// Store a versioned session document.
 ///
-/// Not `PartialEq`: the embedded `niri_ipc::Window`/`Output` types do not
-/// implement equality. Compare via JSON values.
+/// This type does not implement `PartialEq` because `niri_ipc::Window` and
+/// `niri_ipc::Output` do not implement equality. Compare JSON values instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotDocument {
     /// Schema version of this document.
@@ -94,9 +93,9 @@ impl std::error::Error for Error {}
 
 /// Build a document from a model and its inferred application instances.
 ///
-/// Windows without a pid are excluded (EC-001). Windows are referenced by id
-/// from workspaces and applications; placement at restore is driven by the
-/// (output name, workspace index) nesting, not the live window ids.
+/// Exclude windows without a pid. See EC-001. Workspaces and applications
+/// reference windows by id. Restore uses the output name and workspace index to
+/// place windows instead of their previous live ids.
 pub fn from_model(model: &Model, instances: &[ApplicationInstance]) -> SnapshotDocument {
     let windows: HashMap<u64, Window> = model
         .windows()
@@ -145,7 +144,7 @@ pub fn from_model(model: &Model, instances: &[ApplicationInstance]) -> SnapshotD
     }
 }
 
-/// The first non-None app_id among the given windows (by ascending id).
+/// Return the first app_id among the given windows in ascending id order.
 fn first_app_id(model: &Model, window_ids: &[u64]) -> Option<String> {
     window_ids
         .iter()
@@ -160,7 +159,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<SnapshotDocument, Error> {
     Ok(serde_json::from_str(&json)?)
 }
 
-/// Write a document atomically via a temp file plus rename.
+/// Write a document atomically with a temporary file and rename.
 pub fn write_atomic(path: impl AsRef<Path>, doc: &SnapshotDocument) -> Result<(), Error> {
     let path = path.as_ref();
     let parent = path

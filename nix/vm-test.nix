@@ -1,19 +1,17 @@
-# NixOS VM test for the nirivana modules (FR-008).
+# Test the nirivana modules in NixOS VMs. See FR-008.
 #
-# Nodes:
-#   machine - restoreOnStartup = false: daemon unit active, config carries the
-#             module's values, full harness cycle (AC-001, AC-002, AC-005)
-#   restore - restoreOnStartup = true: restore unit skipped without a snapshot,
-#             runs with one (AC-004, EC-001)
-#   hm       - Home Manager delivery: daemon starts from the user context and
-#             writes a snapshot (AC-003)
+# The machine node disables restoreOnStartup. It checks the daemon unit and
+# generated config, then runs the full harness cycle. See AC-001, AC-002, and
+# AC-005. The restore node enables restoreOnStartup and checks that systemd
+# skips restore without a snapshot and runs it with one. See AC-004 and EC-001.
+# The hm node checks that Home Manager starts the daemon in the user context
+# and writes a snapshot. See AC-003.
 #
-# Each node boots host niri on the virtual display (virtio-gpu via
-# hardware.graphics.enable) from alice's autologin tty1 login session, then
-# starts the module's units and drives the adapted T-015 harness against a
-# nested niri session. The daemon only writes a snapshot when the session model
-# changes (no write on a static session), so the machine node spawns a fixture
-# window before asserting the snapshot file appears.
+# Each node boots host Niri on a virtio-gpu display through
+# hardware.graphics.enable. Alice's autologin tty1 session starts Niri and the
+# module units. The adapted T-015 harness then drives a nested Niri session.
+# The daemon does not write an unchanged session model, so the machine node
+# spawns a fixture window before expecting the snapshot file.
 {
   pkgs,
   nirivana,
@@ -23,8 +21,8 @@
   homeManagerNixosModule,
 }:
 let
-  # The harness and its nested niri config, bundled without the fixture crate
-  # (the VM uses the Nix-built fixture via FIXTURE_BIN).
+  # Bundle the harness and nested Niri config without the fixture crate. The VM
+  # selects the Nix-built fixture through FIXTURE_BIN.
   harness = pkgs.runCommand "nirivana-harness" { } ''
     mkdir -p $out
     cp ${../integration/harness.sh} $out/harness.sh
@@ -32,8 +30,8 @@ let
     chmod +x $out/harness.sh
   '';
 
-  # Shared node base: test user with DRM access, auto-login into a logind seat,
-  # host niri started from the tty1 login, and the harness's tools.
+  # Give each node a test user with DRM access, a logind seat through
+  # auto-login, host Niri on tty1, and the harness tools.
   common =
     {
       config,
@@ -48,14 +46,14 @@ let
         extraGroups = [ "video" ];
       };
 
-      # Auto-login alice on tty1 so host niri runs inside a real logind seat;
-      # libseat needs one to open the DRM device on the virtio GPU.
+      # Auto-login alice on tty1 so host Niri runs inside a logind seat. Libseat
+      # needs that seat to open the DRM device on the virtio GPU.
       services.getty.autologinUser = "alice";
 
-      # Start host niri from alice's tty1 login. --session strips DISPLAY /
-      # WAYLAND_DISPLAY from the environment (test-instrumentation exports
-      # DISPLAY=:0.0, which would otherwise select the X11 backend) and picks
-      # the DRM/TTY backend.
+      # Start host Niri from alice's tty1 login. Test instrumentation exports
+      # DISPLAY=:0.0, which would otherwise select the X11 backend. The
+      # --session flag removes DISPLAY and WAYLAND_DISPLAY from the environment
+      # and selects the DRM/TTY backend.
       programs.bash.loginShellInit = ''
         if [ "$(tty)" = "/dev/tty1" ]; then
           exec niri --session >/tmp/host-niri.log 2>&1
@@ -70,8 +68,8 @@ let
         fixture
       ];
 
-      # virtio-gpu (VirGL) so host niri can use the DRM backend; the default -vga
-      # std device exposes no /dev/dri node.
+      # Use virtio-gpu with VirGL so host Niri can use the DRM backend. The
+      # default -vga std device exposes no /dev/dri node.
       hardware.graphics.enable = true;
       virtualisation.qemu.options = [ "-vga none -device virtio-gpu-pci" ];
     };
@@ -149,8 +147,8 @@ pkgs.testers.runNixOSTest {
       ...
     }:
     {
-      # Home Manager delivery for alice (EC-002: the modules are mutually
-      # exclusive, so this node does not import nixosModule).
+      # Test Home Manager delivery for alice without importing nixosModule.
+      # The two modules are mutually exclusive. See EC-002.
       imports = [
         common
         homeManagerNixosModule
@@ -192,7 +190,7 @@ pkgs.testers.runNixOSTest {
             if status == 0:
                 return
             time.sleep(1)
-        # EC-004: fail with the compositor log rather than hanging.
+        # Print the compositor log on timeout instead of hanging. See EC-004.
         node.succeed("cat /tmp/host-niri.log >&2")
         raise Exception(f"timed out waiting for '{pattern}' in host niri log")
 
@@ -207,9 +205,9 @@ pkgs.testers.runNixOSTest {
         return node.succeed(alice_cmd(cmd))
 
     def start_session(node):
-        # Host niri is started by alice's autologin tty1 login shell
-        # (services.getty.autologinUser + programs.bash.loginShellInit); wait
-        # for it to come up, then wire its sockets into the user manager.
+        # Alice's autologin tty1 shell starts host Niri through
+        # services.getty.autologinUser and programs.bash.loginShellInit. Wait for
+        # startup, then import its sockets into the user manager.
         node.wait_for_unit("multi-user.target")
         node.succeed("systemctl start user@1000.service")
         node.wait_for_unit("user@1000.service")
@@ -221,22 +219,22 @@ pkgs.testers.runNixOSTest {
         host_ipc = node.succeed(
             "sed -n 's/.*IPC listening on: \\([^ ]*\\).*/\\1/p' /tmp/host-niri.log | tail -1"
         ).strip()
-        # Mirrors niri's systemd integration (EC-003): NIRI_SOCKET must reach
-        # the user manager so the daemon unit can connect to the compositor.
+        # Copy Niri's systemd integration. NIRI_SOCKET must reach the user
+        # manager so the daemon can connect to the compositor. See EC-003.
         alice(
             node,
             f"NIRI_SOCKET={host_ipc} WAYLAND_DISPLAY={host_wl} "
             "systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY",
         )
-        # Start the daemon unit directly. graphical-session.target ships with
-        # RefuseManualStart=yes (only niri-session activates it, via
-        # niri.service's BindsTo), so the test drives the unit on its own.
+        # Start the daemon unit directly. graphical-session.target sets
+        # RefuseManualStart=yes, and only niri-session activates it through
+        # niri.service's BindsTo. The test therefore starts this unit on its own.
         alice(node, "systemctl --user start nirivana.service")
         return host_wl, host_ipc
 
     start_all()
 
-    # --- machine node: full cycle (AC-001, AC-002, AC-005) ----------------
+    # Run the full cycle on the machine node. See AC-001, AC-002, and AC-005.
     host_wl, host_ipc = start_session(machine)
 
     # AC-001: the daemon unit is active.
@@ -258,7 +256,7 @@ pkgs.testers.runNixOSTest {
     )
     machine.wait_until_succeeds("test -s /home/alice/.local/share/nirivana/session.json")
 
-    # AC-005: the full snapshot, close-windows, restore cycle.
+    # Run the full snapshot, close-windows, and restore cycle. See AC-005.
     machine.succeed(
         "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; "
         f"export WAYLAND_DISPLAY={host_wl}; "
@@ -267,11 +265,11 @@ pkgs.testers.runNixOSTest {
         "${harness}/harness.sh'"
     )
 
-    # --- restore node: restore-on-startup (AC-004, EC-001) ----------------
+    # Test restore on startup on the restore node. See AC-004 and EC-001.
     host_wl, host_ipc = start_session(restore)
 
-    # EC-001: no snapshot on first boot, so the restore unit is skipped. Start
-    # it explicitly and let systemd evaluate its ConditionPathExists.
+    # Start the restore unit without a snapshot and let systemd evaluate
+    # ConditionPathExists. Systemd must skip the unit on first boot. See EC-001.
     alice(restore, "systemctl --user start nirivana-restore.service")
     restore.wait_until_succeeds(
         alice_cmd(
@@ -279,7 +277,7 @@ pkgs.testers.runNixOSTest {
         )
     )
 
-    # Seed a minimal valid snapshot (empty session document).
+    # Seed a minimal valid snapshot with an empty session document.
     restore.succeed("mkdir -p /home/alice/.local/share/nirivana")
     restore.succeed(
         "cat > /home/alice/.local/share/nirivana/session.json <<'EOF'\n"
@@ -287,7 +285,7 @@ pkgs.testers.runNixOSTest {
         "EOF"
     )
 
-    # Restart the restore unit: the condition now holds, so it must run and
+    # Restart the restore unit after the condition succeeds. It must run and
     # exit cleanly.
     alice(restore, "systemctl --user restart nirivana-restore.service")
     restore.wait_until_succeeds(
@@ -301,7 +299,7 @@ pkgs.testers.runNixOSTest {
         )
     )
 
-    # --- hm node: home-manager delivery (AC-003) --------------------------
+    # Test Home Manager delivery on the hm node. See AC-003.
     host_wl, host_ipc = start_session(hm)
 
     # AC-003: the daemon unit starts from the user context.

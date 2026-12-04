@@ -1,5 +1,5 @@
 {
-  description = "throwparty/compass";
+  description = "Save and restore Niri sessions with Nirivana";
 
   inputs = {
     flake-utils.url = "github:numtide/flake-utils";
@@ -105,7 +105,7 @@
               cargoHash = "sha256-vKwGv3pdOgvJmAnq7aQU0wu/+vOL5zMh4qTUVOEeAj0=";
 
               meta = {
-                description = "Session save and restore for Niri";
+                description = "Save and restore Niri sessions";
                 license = pkgs.lib.licenses.mit;
                 mainProgram = "nirivana";
               };
@@ -139,8 +139,8 @@
         {
           imports = [ ./modules/nirivana.nix ];
 
-          # nixos delivery: package system-wide, store-immutable config passed
-          # explicitly in both units.
+          # Install the package system-wide on NixOS and pass the immutable
+          # store config to both units.
           config = lib.mkIf cfg.enable {
             services.nirivana.package = lib.mkDefault self.packages.${pkgs.system}.default;
             environment.systemPackages = [ cfg.package ];
@@ -165,10 +165,9 @@
         }:
         let
           cfg = config.services.nirivana;
-          # Translate NixOS-canonical units into Home Manager's capitalized
-          # section shape. Preserve activation behaviour via X-RestartIfChanged:
-          # nirivana-restore is session-start only and must not be
-          # restarted/started by sd-switch during Home Manager activation.
+          # Convert NixOS unit attributes to Home Manager's capitalized sections.
+          # X-RestartIfChanged prevents sd-switch from starting or restarting
+          # nirivana-restore during activation. Restore runs only at session start.
           toSections = _: u: {
             Unit =
               u.unitConfig
@@ -182,8 +181,8 @@
         {
           imports = [ ./modules/nirivana.nix ];
 
-          # home delivery: package in the user profile, config at the default
-          # path so no flag is needed.
+          # Install the package in the Home Manager user profile and write the
+          # default config so the CLI does not need --config.
           config = lib.mkIf cfg.enable {
             services.nirivana.package = lib.mkDefault self.packages.${pkgs.system}.default;
             home.packages = [ cfg.package ];

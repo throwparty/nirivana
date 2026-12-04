@@ -1,18 +1,17 @@
-# Shared NixOS/Home Manager module for nirivana.
+# Define shared NixOS and Home Manager options for nirivana.
 #
-# Both NixOS and Home Manager provide systemd user units, but with different
-# option shapes: NixOS uses wantedBy/unitConfig/serviceConfig, Home Manager
-# uses the capitalized [Unit]/[Service]/[Install] sections. So the shared
-# module defines the units once, in NixOS-canonical form, under the internal
-# `units` option. The delivery wrappers (T-004) map them into their context:
-# nixos installs the package via environment.systemPackages and passes
-# --config <store path> in ExecStart; home installs via home.packages and
-# writes the config to xdg.configFile at the default path.
+# NixOS represents systemd user units with wantedBy, unitConfig, and
+# serviceConfig. Home Manager uses [Unit], [Service], and [Install]. The shared
+# module defines each unit once under the internal `units` option. The NixOS
+# wrapper installs the package with environment.systemPackages and passes
+# --config <store path> in ExecStart. The Home Manager wrapper installs the
+# package with home.packages and writes the default config with xdg.configFile.
+# See T-004.
 #
-# The modules are mutually exclusive: enable one or the other, never both
-# (EC-002). The daemon reads $NIRI_SOCKET from the session environment, which
-# niri imports into the systemd user manager at startup; without niri's
-# systemd integration the service fails fast (EC-003).
+# Enable only one of these modules. See EC-002. Niri imports $NIRI_SOCKET into
+# the systemd user manager at startup, and the daemon reads it from the session
+# environment. The service fails at startup when Niri's systemd integration is
+# absent. See EC-003.
 {
   config,
   lib,
@@ -65,7 +64,7 @@ let
     nirivana = {
       wantedBy = [ "graphical-session.target" ];
       unitConfig = {
-        Description = "Nirivana session management daemon";
+        Description = "Nirivana snapshot daemon";
         PartOf = [ "graphical-session.target" ];
         After = [ "graphical-session.target" ];
       };
@@ -77,8 +76,8 @@ let
     };
     nirivana-restore = {
       wantedBy = [ "graphical-session.target" ];
-      # Do not restart or start during NixOS / Home Manager activation;
-      # restore is session-start only (one-shot, graphical-session-bound).
+      # Run this one-shot restore unit only when the graphical session starts.
+      # Do not start or restart it during NixOS or Home Manager activation.
       restartIfChanged = false;
       unitConfig = {
         Description = "Nirivana session restore";
@@ -87,18 +86,18 @@ let
           "graphical-session.target"
           "nirivana.service"
         ];
-        # Skipped cleanly on first boot, when no snapshot exists yet (EC-001).
+        # Systemd skips restore on first boot when no snapshot exists. See EC-001.
         ConditionPathExists = "%h/.local/share/nirivana/session.json";
       };
       serviceConfig = {
         Type = "oneshot";
-        # Only one restore per Niri session. The marker is keyed by the NIRI
-        # socket inode and lives in the per-login runtime directory, so a Niri
-        # restart gets a fresh marker while a Home Manager activation,
-        # daemon-reload, or manual restart does not replay the restore. Remove
-        # /run/user/$UID/nirivana-restore-*.started to force a retry.
+        # Restore once per Niri session. Key the marker by the NIRI socket inode
+        # and store it in the per-login runtime directory. A Niri restart uses a
+        # new socket inode and therefore a new marker. Home Manager activation,
+        # daemon-reload, and manual restarts reuse the marker and do not replay
+        # restore. Delete /run/user/$UID/nirivana-restore-*.started to retry.
         #
-        # ExecCondition belongs in [Service]; systemd ignores it in [Unit].
+        # Put ExecCondition in [Service] because systemd ignores it in [Unit].
         ExecCondition = "${restoreSessionMarker} check";
         ExecStartPre = "${restoreSessionMarker} mark";
         ExecStart = "${cfg.package}/bin/nirivana restore";
@@ -116,12 +115,12 @@ in
     snapshotIntervalSecs = lib.mkOption {
       type = lib.types.int;
       default = 300;
-      description = "Minimum interval between daemon snapshot writes.";
+      description = "Minimum number of seconds between daemon snapshot writes.";
     };
     restoreTimeoutSecs = lib.mkOption {
       type = lib.types.int;
       default = 30;
-      description = "How long restore waits for an application's recorded windows.";
+      description = "Maximum number of seconds that restore waits for windows after each launch. After the deadline, restore stops waiting for that launch's windows and continues. The per-window policy applies this timeout separately to every recorded window.";
     };
     applications = lib.mkOption {
       type = lib.types.attrsOf (
@@ -156,7 +155,7 @@ in
         }
       );
       default = { };
-      description = "Per-app_id launch policy and command overrides, taking precedence over inferred executables.";
+      description = "Launch policies and command overrides keyed by app_id. A configured command replaces the inferred executable.";
     };
     presets = lib.mkOption {
       type = lib.types.attrsOf (
@@ -187,7 +186,7 @@ in
                     app_id = lib.mkOption {
                       type = lib.types.nullOr lib.types.str;
                       default = null;
-                      description = "app_id for session detection and matching fallback.";
+                      description = "The app_id used for session detection and fallback window matching.";
                     };
                     policy = lib.mkOption {
                       type = policyType;
@@ -224,15 +223,15 @@ in
     restoreOnStartup = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Restore the previous session at graphical-session start.";
+      description = "Whether to restore the previous session when the graphical session starts.";
     };
-    # The rendered daemon config, consumed by the delivery wrappers (T-004).
+    # Delivery wrappers consume this generated daemon config. See T-004.
     configFile = lib.mkOption {
       type = lib.types.package;
       internal = true;
       description = "The generated daemon config file.";
     };
-    # The systemd units in NixOS-canonical form, consumed by the wrappers (T-004).
+    # Delivery wrappers consume these NixOS-form systemd units. See T-004.
     units = lib.mkOption {
       type = lib.types.attrs;
       internal = true;

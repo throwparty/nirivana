@@ -33,6 +33,26 @@ live state, `nirivana infer` prints the application instances that would be
 inferred from the session, and `nirivana test` exposes destructive commands for
 the restore test cycle.
 
+### Vicinae
+
+With `nirivana` on Vicinae's `PATH`, install the launcher command:
+
+```sh
+cd extensions/vicinae
+npm ci
+npm run build
+```
+
+Open **Apply Workspace Preset** in Vicinae. The command reads the preset list
+from the Nirivana config on first use. Choose **Reload Presets** (`Ctrl+R`)
+after editing the config. Presets with variables have one form field per variable.
+Opening a saved combination fills the form with its values. Choose **Enter New
+Values** for a blank form. The extension saves complete combinations
+after `nirivana apply` exits successfully. Each use contributes to the
+combination's rank, with its weight halving every seven days. Reloading presets
+keeps this history. A combination is shown only when its variable names still
+match the preset.
+
 ## Configuration
 
 Nirivana reads `config.toml` in the `nirivana` directory under the XDG config

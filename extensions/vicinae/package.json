@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/vicinaehq/vicinae/main/extra/schemas/extension.json",
+  "name": "nirivana",
+  "private": true,
+  "title": "Nirivana",
+  "description": "Apply named Niri workspace presets",
+  "author": "throwparty",
+  "license": "MIT",
+  "icon": "workspace.svg",
+  "categories": [
+    "System"
+  ],
+  "commands": [
+    {
+      "name": "apply",
+      "title": "Apply Workspace Preset",
+      "description": "Apply a Nirivana preset with a new or saved combination of inputs",
+      "mode": "view"
+    }
+  ],
+  "scripts": {
+    "dev": "vici develop",
+    "build": "vici build",
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@vicinae/api": "^0.31.0",
+    "smol-toml": "^1.4.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "19.1.17",
+    "typescript": "5.9.2"
+  }
+}

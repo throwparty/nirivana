@@ -142,7 +142,7 @@
           # Install the package system-wide on NixOS and pass the immutable
           # store config to both units.
           config = lib.mkIf cfg.enable {
-            services.nirivana.package = lib.mkDefault self.packages.${pkgs.system}.default;
+            services.nirivana.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
             environment.systemPackages = [ cfg.package ];
             systemd.user.services = lib.mkMerge [
               cfg.units
@@ -184,7 +184,7 @@
           # Install the package in the Home Manager user profile and write the
           # default config so the CLI does not need --config.
           config = lib.mkIf cfg.enable {
-            services.nirivana.package = lib.mkDefault self.packages.${pkgs.system}.default;
+            services.nirivana.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
             home.packages = [ cfg.package ];
             xdg.configFile."nirivana/config.toml".source = cfg.configFile;
             systemd.user.services = lib.mapAttrs toSections cfg.units;

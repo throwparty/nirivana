@@ -74,6 +74,11 @@ export function ranked(entries: Combination[], now = Date.now()) {
   return [...entries].sort((a, b) => score(b, now) - score(a, now) || b.lastUsed - a.lastUsed);
 }
 
+export function forget(entries: Combination[], values: string[]) {
+  const key = JSON.stringify(values);
+  return entries.filter(entry => JSON.stringify(entry.values) !== key);
+}
+
 export function remember(entries: Combination[], values: string[], now = Date.now()) {
   const key = JSON.stringify(values);
   const previous = entries.find(entry => JSON.stringify(entry.values) === key);

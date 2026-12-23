@@ -1,4 +1,4 @@
-import { Action, ActionPanel, Cache, closeMainWindow, Form, List, PopToRootType, showToast, Toast } from "@vicinae/api";
+import { Action, ActionPanel, Cache, closeMainWindow, Form, Keyboard, List, PopToRootType, showToast, Toast } from "@vicinae/api";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -47,6 +47,13 @@ function Combinations({ preset, apply }: { preset: Preset; apply: Apply }) {
     });
   }, [preset]);
   if (entries?.length === 0) return <Inputs preset={preset} apply={apply} />;
+  const remove = async (values: string[]) => {
+    try {
+      setEntries(await combinationHistory(configPath, preset).forget(values));
+    } catch (error) {
+      await failure("Could not remove saved combination", error);
+    }
+  };
   const newValues = <Action.Push title="Enter New Values" target={<Inputs preset={preset} apply={apply} />} />;
   return <List navigationTitle={preset.name} isLoading={!entries} isShowingDetail>
     {entries?.map(entry => <List.Item key={JSON.stringify(entry.values)}
@@ -56,6 +63,8 @@ function Combinations({ preset, apply }: { preset: Preset; apply: Apply }) {
       actions={<ActionPanel>
         <Action.Push title="Open Input Form" target={<Inputs preset={preset} apply={apply} values={entry.values} />} />
         <Action title="Apply Saved Combination" onAction={() => apply(preset, entry.values)} />
+        <Action title="Remove Saved Combination" style={Action.Style.Destructive}
+          shortcut={Keyboard.Shortcut.Common.Remove} onAction={() => remove(entry.values)} />
         {newValues}
       </ActionPanel>} />)}
     <List.Item title="Enter New Values" detail={presetDetail(preset)} actions={<ActionPanel>{newValues}</ActionPanel>} />

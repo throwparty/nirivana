@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyArgs, previewRows, readPresets, remember } from "../src/presets.ts";
+import { applyArgs, forget, previewRows, readPresets, remember } from "../src/presets.ts";
 
 test("collects distinct variables only from fields expanded by apply", () => {
   const [preset] = readPresets(`
@@ -48,6 +48,13 @@ test("previews the selected values, window order and conditional placement", () 
     ["1. Launch and place", 'editor "my project"'], ["Working directory", "/src/my project"], ["Window size", "50% × 100%"],
     ["2. Launch if closed", "browser"], ["Condition", "No open window with app ID browser"], ["3. Skip", "old"],
   ]);
+});
+
+test("forgetting a combination removes only that complete tuple", () => {
+  const a = ["same", "x"], b = ["same", "y"], c = ["different", "x"];
+  const entries = remember(remember(remember([], a, 0), b, 1), c, 2);
+  assert.deepEqual(forget(entries, a).map(e => e.values), [c, b]);
+  assert.deepEqual(forget(entries, ["same"]).map(e => e.values), [c, b, a]);
 });
 
 test("reusing a complete tuple increases its rank; old uses decay", () => {

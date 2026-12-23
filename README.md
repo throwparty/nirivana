@@ -50,8 +50,8 @@ Opening a saved combination fills the form with its values. Choose **Enter New
 Values** for a blank form. The extension saves complete combinations
 after `nirivana apply` exits successfully. Each use contributes to the
 combination's rank, with its weight halving every seven days. Reloading presets
-keeps this history. A combination is shown only when its variable names still
-match the preset.
+keeps this history. A saved combination can be removed from its action panel.
+A combination is shown only when its variable names still match the preset.
 
 ## Configuration
 

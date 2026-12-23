@@ -1,6 +1,6 @@
 import { LocalStorage } from "@vicinae/api";
 import { z } from "zod";
-import { ranked, remember, type Combination, type Preset } from "./presets";
+import { forget, ranked, remember, type Combination, type Preset } from "./presets";
 
 const entry = z.object({ values: z.array(z.string()), weight: z.number().positive(), lastUsed: z.number() });
 
@@ -21,6 +21,12 @@ export function combinationHistory(config: string, preset: Preset) {
     ranked: async () => ranked(await load()),
     record: async (values: string[]) => {
       await LocalStorage.setItem(key, JSON.stringify(remember(await load(), values)));
+    },
+    forget: async (values: string[]) => {
+      const remaining = forget(await load(), values);
+      if (remaining.length) await LocalStorage.setItem(key, JSON.stringify(remaining));
+      else await LocalStorage.removeItem(key);
+      return remaining;
     },
   };
 }
